@@ -34,6 +34,7 @@ public sealed class DesignContractTests
     {
         var pagesDirectory = Path.Combine(RepositoryLocator.FindRoot(), "src", "Raider.Web", "Pages");
         var razorFiles = Directory.GetFiles(pagesDirectory, "*.cshtml", SearchOption.AllDirectories);
+        Assert.NotEmpty(razorFiles);
 
         foreach (var file in razorFiles)
         {
@@ -41,7 +42,7 @@ public sealed class DesignContractTests
             Assert.DoesNotContain("fonts.googleapis.com", content, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("fonts.gstatic.com", content, StringComparison.OrdinalIgnoreCase);
 
-            var rawMatches = Regex.Matches(content, @"Html\.Raw\(");
+            var rawMatches = Regex.Matches(content, @"Html\.Raw\s*\(");
             foreach (Match match in rawMatches)
             {
                 var windowLength = Math.Min(120, content.Length - match.Index);
@@ -59,8 +60,13 @@ public sealed class DesignContractTests
         var headerPath = Assert.Single(headerFiles);
         var content = File.ReadAllText(headerPath);
 
-        Assert.Contains("라이브", content, StringComparison.Ordinal);
-        Assert.Contains("리캡", content, StringComparison.Ordinal);
-        Assert.Contains("상태", content, StringComparison.Ordinal);
+        var navMatch = Regex.Match(content, @"<nav\b[^>]*class=""main-nav""[^>]*>(?<inner>.*?)</nav>", RegexOptions.Singleline);
+        Assert.True(navMatch.Success, "Could not locate main-nav element in _SiteHeader.cshtml.");
+
+        var labels = Regex.Matches(navMatch.Groups["inner"].Value, @"<a\b[^>]*>(?<label>[^<]+)</a>")
+            .Select(match => match.Groups["label"].Value.Trim())
+            .ToArray();
+
+        Assert.Equal(["라이브", "리캡", "상태"], labels);
     }
 }

@@ -53,7 +53,10 @@ public sealed class SecurityAndDeploymentContractTests
     public void FixturesDoNotContainRealTokensCookiesOrSecrets()
     {
         var fixturesDirectory = Path.Combine(RepositoryLocator.FindRoot(), "fixtures");
-        foreach (var file in Directory.GetFiles(fixturesDirectory, "*.json", SearchOption.AllDirectories))
+        var fixtureFiles = Directory.GetFiles(fixturesDirectory, "*.json", SearchOption.AllDirectories);
+        Assert.NotEmpty(fixtureFiles);
+
+        foreach (var file in fixtureFiles)
         {
             var content = File.ReadAllText(file);
             Assert.DoesNotMatch(new Regex(@"(NID_AUT|NID_SES|Bearer\s+[A-Za-z0-9._-]{20,}|clientSecret""\s*:\s*""[^""]{8,})", RegexOptions.IgnoreCase), content);
