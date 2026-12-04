@@ -1,10 +1,7 @@
-# Raider 작업 지침 (도메인 판단 사항).
+# Raider
 
-- **제품 범위**: CHZZK과 SOOP의 현재 라이브만 수집한다. 과거 방송, 오프라인 채널, 채팅 본문, 후원 금액, 이용자 순위·백분위는 범위 밖이다.
-- **읽기 격리**: 홈(`/`)과 상태(`/status`) 요청은 현재 메모리 스냅샷만 읽으며 외부 플랫폼 호출이나 잠금을 기다리지 않는다.
-- **실패 격리**: 한 플랫폼 장애나 인증 키 누락이 프로세스 기동과 다른 플랫폼 수집을 막지 않는다. 외부 장애를 정상 빈 목록으로 처리하지 않고 마지막 정상 목록을 유지한다.
-- **시간·저장·로그**: 내부 시각은 `DateTimeOffset`으로 유지하고 사용자 표시만 `Asia/Seoul` 기준을 쓴다. 공용 즐겨찾기와 CHZZK 채팅 일자 건수만 SQLite에 저장한다(메모리 캐시 금지). 비밀값, 원본 응답, 방송 제목, 방송인 이름, 검색어는 로그나 화면 오류에 남기지 않는다.
-- **검증**: 외부 API는 자동 테스트에서 호출하지 않는다. 완료 전 다음 검사를 통과해야 한다:
+- Before finishing, run:
   - `dotnet test --filter "FullyQualifiedName!~Playwright"`
   - `dotnet format --verify-no-changes`
   - `dotnet build --no-restore -warnaserror`
+- Do not call external APIs in automated tests or log credentials.
