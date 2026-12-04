@@ -1,5 +1,19 @@
 # Raider 릴리스 기록.
 
+## v2.4.9. 2026-12-04.
+
+- **계약 테스트 및 린트 강제**: 아키텍처 의존 경계, 플랫폼 DTO 은닉, 금지 타입 접미사, `async`/`Async` 명명, 금지 패키지, 단일 CSS·다크 토큰·외부 폰트 CDN 금지, `Dockerfile`/`docker-compose.yml` 보안 제한, 홈 필터 쿼리 파라미터의 헤더 새로고침 폼 보존, `.editorconfig`(`EnforceCodeStyleInBuild`, `IDE1006`)을 기계적 검사로 전환했다.
+- **에이전트 지침 정리**: 코드·린트·테스트와 중복되거나 실제 코드와 어긋난 산문(`.agent/PLAN.md`, `ENGINEERING.md`, `DESIGN.md`, `DEPLOYMENT.md`, `plans/*.md`)을 제거하고, 3×3 블라인드 제거 평가와 21건 변이 테스트를 거쳐 최소 루트 지침([AGENTS.md](.agent/AGENTS.md))만 유지했다.
+- 앱 런타임 동작, 수집, SQLite 스키마, 화면 UI는 v2.4.8과 같다.
+
+### 검증 결과.
+
+| 항목 | 결과 |
+| --- | --- |
+| 자동 테스트 | Playwright 제외 `dotnet test` 158개 통과 (계약 테스트 13개 포함). 변이 테스트 21/21 killed. |
+| 코드 포맷 | `dotnet format --verify-no-changes` 통과. |
+| 빌드 | `dotnet build --no-restore -warnaserror` 경고 0. |
+
 ## v2.4.8. 2026-11-15.
 
 `v2.4.7` 태그는 `8a38276`에 있다. `ubuntu-latest`가 Ubuntu 26.04가 된 뒤 Playwright 1.60.0이 Chromium 의존성을 설치하지 못해 이미지 게시가 실행되지 않았다. 그 태그는 옮기지 않는다. 검증 잡은 `ubuntu-24.04`에서 돈다.
