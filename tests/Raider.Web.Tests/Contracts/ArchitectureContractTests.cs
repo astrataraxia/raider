@@ -3,7 +3,9 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
+using Microsoft.AspNetCore.Mvc;
 using Raider.Web.Chzzk;
+using Raider.Web.Pages;
 using Raider.Web.Soop;
 
 namespace Raider.Web.Tests.Contracts;
@@ -145,5 +147,26 @@ public sealed class ArchitectureContractTests
             .ToArray();
 
         Assert.Empty(violations);
+    }
+
+    [Fact]
+    public void HomeFilterQueryParametersArePreservedInSiteHeaderRefreshForm()
+    {
+        var headerPath = Path.Combine(RepositoryLocator.FindRoot(), "src", "Raider.Web", "Pages", "Shared", "_SiteHeader.cshtml");
+        var headerMarkup = File.ReadAllText(headerPath);
+
+        var queryNames = typeof(IndexModel)
+            .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Select(property => (Property: property, Attr: property.GetCustomAttribute<BindPropertyAttribute>()))
+            .Where(item => item.Attr is { SupportsGet: true })
+            .Select(item => (item.Attr!.Name ?? item.Property.Name).ToLowerInvariant())
+            .Where(name => name != "p")
+            .ToArray();
+
+        var missing = queryNames
+            .Where(name => !Regex.IsMatch(headerMarkup, $@"<input\s+type=""hidden""\s+name=""{Regex.Escape(name)}""", RegexOptions.IgnoreCase))
+            .ToArray();
+
+        Assert.Empty(missing);
     }
 }
