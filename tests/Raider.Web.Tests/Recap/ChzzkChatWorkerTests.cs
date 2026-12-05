@@ -37,6 +37,8 @@ public sealed class ChzzkChatWorkerTests : IDisposable
         var (worker, store, _) = await CreateWorkerAsync(
             [new Favorite(Platform.Chzzk, "channel-alpha", "Alpha")],
             [Stream("alpha", Platform.Chzzk)]);
+        await store.RegisterTrackedViewerAsync("me", CancellationToken.None);
+        await store.RegisterTrackedViewerAsync("other", CancellationToken.None);
 
         await worker.IngestFrameAsync(
             "channel-alpha",
@@ -61,9 +63,10 @@ public sealed class ChzzkChatWorkerTests : IDisposable
     [Fact]
     public async Task FlushClearsPendingAndRecordsSuccess()
     {
-        var (worker, _, _) = await CreateWorkerAsync(
+        var (worker, store, _) = await CreateWorkerAsync(
             [new Favorite(Platform.Chzzk, "channel-alpha", "Alpha")],
             [Stream("alpha", Platform.Chzzk)]);
+        await store.RegisterTrackedViewerAsync("me", CancellationToken.None);
 
         Assert.False(worker.ReadActivity().Enabled);
         Assert.Equal(0, worker.ReadActivity().PendingCount);
@@ -83,6 +86,82 @@ public sealed class ChzzkChatWorkerTests : IDisposable
         Assert.NotNull(activity.LastFlushAt);
     }
 
+    [Fact]
+    public async Task IngestIgnoresUntrackedViewersByDefault()
+    {
+        var (worker, store, _) = await CreateWorkerAsync(
+            [new Favorite(Platform.Chzzk, "channel-alpha", "Alpha")],
+            [Stream("alpha", Platform.Chzzk)]);
+        await store.RegisterTrackedViewerAsync("me", CancellationToken.None);
+
+        await worker.IngestFrameAsync(
+            "channel-alpha",
+            """{"cmd":93101,"bdy":[{"uid":"me","msg":"mine","msgTime":1},{"uid":"stranger","msg":"ignore","msgTime":2}]}""",
+            CancellationToken.None);
+
+        Assert.Equal(1, worker.ReadActivity().PendingCount);
+        await worker.FlushPendingChatsAsync(CancellationToken.None);
+
+        Assert.Equal(1, Assert.Single(await store.ListViewerDaysAsync("me", CancellationToken.None)).Count);
+        Assert.Empty(await store.ListViewerDaysAsync("stranger", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task PruneIsNoOpWhenRetentionDaysIsUnset()
+    {
+        var (worker, store, _) = await CreateWorkerAsync(
+            [new Favorite(Platform.Chzzk, "channel-alpha", "Alpha")],
+            [Stream("alpha", Platform.Chzzk)]);
+
+        await store.AddChatAsync("channel-alpha", "me", new DateOnly(2020, 1, 1), CancellationToken.None);
+
+        var deleted = await worker.PruneExpiredChatsIfDueAsync(CancellationToken.None);
+
+        Assert.Equal(0, deleted);
+        Assert.Single(await store.ListViewerDaysAsync("me", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task PruneDeletesExpiredRowsOncePerDayWhenRetentionDaysIsConfigured()
+    {
+        var (worker, store, now) = await CreateWorkerAsync(
+            [new Favorite(Platform.Chzzk, "channel-alpha", "Alpha")],
+            [Stream("alpha", Platform.Chzzk)],
+            retentionDays: 30);
+
+        var today = SeoulCalendar.DateFrom(now);
+        await store.AddChatAsync("channel-alpha", "me", today.AddDays(-40), CancellationToken.None);
+        await store.AddChatAsync("channel-alpha", "me", today.AddDays(-5), CancellationToken.None);
+
+        var firstDeleted = await worker.PruneExpiredChatsIfDueAsync(CancellationToken.None);
+        var secondDeleted = await worker.PruneExpiredChatsIfDueAsync(CancellationToken.None);
+
+        Assert.Equal(1, firstDeleted);
+        Assert.Equal(0, secondDeleted);
+        var remaining = Assert.Single(await store.ListViewerDaysAsync("me", CancellationToken.None));
+        Assert.Equal(today.AddDays(-5), remaining.Date);
+    }
+
+    [Fact]
+    public async Task IngestFiltersToAllowedSenderIdsWhenConfigured()
+    {
+        var (worker, store, _) = await CreateWorkerAsync(
+            [new Favorite(Platform.Chzzk, "channel-alpha", "Alpha")],
+            [Stream("alpha", Platform.Chzzk)],
+            allowedSenderIds: "me, friend");
+
+        await worker.IngestFrameAsync(
+            "channel-alpha",
+            """{"cmd":93101,"bdy":[{"uid":"me","msg":"hi","msgTime":1},{"uid":"other","msg":"skip","msgTime":2},{"uid":"friend","msg":"yo","msgTime":3}]}""",
+            CancellationToken.None);
+
+        await worker.FlushPendingChatsAsync(CancellationToken.None);
+
+        Assert.Equal(1, Assert.Single(await store.ListViewerDaysAsync("me", CancellationToken.None)).Count);
+        Assert.Equal(1, Assert.Single(await store.ListViewerDaysAsync("friend", CancellationToken.None)).Count);
+        Assert.Empty(await store.ListViewerDaysAsync("other", CancellationToken.None));
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(directory))
@@ -93,7 +172,9 @@ public sealed class ChzzkChatWorkerTests : IDisposable
 
     private async Task<(ChzzkChatWorker Worker, ChatCountStore Store, DateTimeOffset Now)> CreateWorkerAsync(
         Favorite[] saved,
-        LiveStream[] live)
+        LiveStream[] live,
+        int? retentionDays = null,
+        string? allowedSenderIds = null)
     {
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, "raider.db");
@@ -116,7 +197,12 @@ public sealed class ChzzkChatWorkerTests : IDisposable
             snapshots,
             new ChzzkChatAccess(new HttpClient(new ClosedHandler())),
             TimeProvider.System,
-            Options.Create(new ChatOptions { Enabled = false }),
+            Options.Create(new ChatOptions
+            {
+                Enabled = false,
+                RetentionDays = retentionDays,
+                AllowedSenderIds = allowedSenderIds,
+            }),
             NullLogger<ChzzkChatWorker>.Instance);
         return (worker, chatStore, DateTimeOffset.UtcNow);
     }

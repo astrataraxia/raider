@@ -25,6 +25,7 @@ public sealed class ChzzkChatWorker(
 {
     private static readonly TimeSpan FlushInterval = TimeSpan.FromSeconds(15);
     private readonly bool chatEnabled = options.Value.Enabled;
+    private readonly HashSet<string> allowedSenderIds = options.Value.ParseAllowedSenderIds();
     private readonly object pendingLock = new();
     private readonly object activityLock = new();
     private readonly Dictionary<PendingChat, int> pending = [];
@@ -35,6 +36,7 @@ public sealed class ChzzkChatWorker(
     private bool lastTickFailed;
     private DateTimeOffset? lastFlushAt;
     private bool? lastFlushSucceeded;
+    private DateOnly? lastPrunedDay;
 
     public ChatActivity ReadActivity()
     {
@@ -106,6 +108,7 @@ public sealed class ChzzkChatWorker(
             try
             {
                 await FlushPendingChatsAsync(stoppingToken);
+                await PruneExpiredChatsIfDueAsync(stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -145,6 +148,11 @@ public sealed class ChzzkChatWorker(
         {
             foreach (var sender in senders)
             {
+                if (!IsTrackedSender(sender.SenderChannelId))
+                {
+                    continue;
+                }
+
                 var chat = new PendingChat(channelId, sender.SenderChannelId, day);
                 pending.TryGetValue(chat, out var count);
                 pending[chat] = count + 1;
@@ -206,6 +214,28 @@ public sealed class ChzzkChatWorker(
             lastFlushSucceeded = true;
         }
     }
+
+    public async Task<int> PruneExpiredChatsIfDueAsync(CancellationToken cancellationToken)
+    {
+        if (options.Value.RetentionDays is not int retentionDays || retentionDays <= 0)
+        {
+            return 0;
+        }
+
+        var today = SeoulCalendar.DateFrom(timeProvider.GetUtcNow());
+        if (lastPrunedDay == today)
+        {
+            return 0;
+        }
+
+        var cutoff = today.AddDays(-retentionDays);
+        var deleted = await store.PruneOlderThanAsync(cutoff, cancellationToken);
+        lastPrunedDay = today;
+        return deleted;
+    }
+
+    private bool IsTrackedSender(string senderChannelId)
+        => store.IsTrackedViewer(senderChannelId) || allowedSenderIds.Contains(senderChannelId);
 
     private int PendingCount()
     {

@@ -24,6 +24,7 @@ public sealed class FavoriteStore
     public Task InitializeAsync(CancellationToken cancellationToken)
         => SqliteDatabase.ExecuteAsync(contexts, async (db, token) =>
         {
+            await SqliteDatabase.ConfigurePragmasAsync(db, token);
             await db.Database.EnsureCreatedAsync(token);
 
             // Migration: add category column if it doesn't exist (for existing databases)

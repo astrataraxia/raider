@@ -102,6 +102,7 @@ public sealed class RecapPageTests
         var state = QueryHelpers.ParseQuery(location.Query)["state"].ToString();
         using var callback = await client.GetAsync($"/auth/chzzk/callback?code=code-1&state={state}", CancellationToken.None);
         Assert.Equal("/recap", callback.Headers.Location?.OriginalString);
+        Assert.True(store.IsTrackedViewer("me-1"));
 
         using var recap = await client.GetAsync("/recap", CancellationToken.None);
         recap.EnsureSuccessStatusCode();

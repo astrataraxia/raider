@@ -30,6 +30,7 @@ public sealed class RecapModel(ChatCountStore store, FavoriteStore favorites) : 
         }
 
         IsSignedIn = true;
+        await store.RegisterTrackedViewerAsync(channelId, cancellationToken);
 
         var names = (await favorites.ListAsync(cancellationToken))
             .GroupBy(favorite => favorite.ChannelId, StringComparer.Ordinal)

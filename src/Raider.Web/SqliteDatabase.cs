@@ -27,7 +27,7 @@ internal static class SqliteDatabase
             DataSource = databasePath,
             Mode = SqliteOpenMode.ReadWriteCreate,
             Pooling = false,
-            DefaultTimeout = 2,
+            DefaultTimeout = 5,
         }.ToString());
         return options;
     }
@@ -70,6 +70,24 @@ internal static class SqliteDatabase
         {
             await connection.OpenAsync(cancellationToken);
         }
+
+        await using var command = connection.CreateCommand();
+        command.CommandText = "PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;";
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public static async Task ConfigurePragmasAsync(DbContext db, CancellationToken cancellationToken)
+    {
+        await OpenAsync(db, cancellationToken);
+        await using var command = db.Database.GetDbConnection().CreateCommand();
+        command.CommandText =
+            """
+            PRAGMA auto_vacuum = INCREMENTAL;
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
+            """;
+        await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private static bool IsLocked(Exception exception)

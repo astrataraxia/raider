@@ -9,22 +9,10 @@ public class ChatCountDbContext : DbContext
     {
     }
 
-    public DbSet<ChatDayCount> ChatDayCounts => Set<ChatDayCount>();
     public DbSet<BroadcastDay> BroadcastDays => Set<BroadcastDay>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
-        modelBuilder.Entity<ChatDayCount>(entity =>
-        {
-            entity.ToTable("chat_day_counts");
-            entity.HasKey(e => new { e.ChannelId, e.SenderChannelId, e.Date });
-
-            entity.Property(e => e.ChannelId).IsRequired().HasColumnName("channel_id");
-            entity.Property(e => e.SenderChannelId).IsRequired().HasColumnName("sender_channel_id");
-            entity.Property(e => e.Date).IsRequired().HasColumnName("date_kst");
-            entity.Property(e => e.Count).IsRequired().HasColumnName("count");
-        });
-
         modelBuilder.Entity<BroadcastDay>(entity =>
         {
             entity.ToTable("broadcast_days");
@@ -40,4 +28,10 @@ public class ChatCountDbContext : DbContext
 
     public static DateOnly ParseDate(string value)
         => DateOnly.ParseExact(value, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+
+    public static int FormatDateInt(DateOnly date)
+        => (date.Year * 10000) + (date.Month * 100) + date.Day;
+
+    public static DateOnly ParseDateInt(int value)
+        => new(value / 10000, (value / 100) % 100, value % 100);
 }

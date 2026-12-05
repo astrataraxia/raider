@@ -1,5 +1,20 @@
 # Raider 릴리스 기록.
 
+## v2.5.0. 2026-12-05.
+
+- **SQLite `chat_day_counts` 스키마 최적화**: `chat_channels`·`chat_senders` surrogate `INTEGER` 매핑 테이블, `WITHOUT ROWID` 복합 PK `(channel_id, sender_id, date_ymd)`, `idx_chat_day_counts_sender` 보조 인덱스를 적용해 중복 저장과 Full Scan을 제거했다.
+- **동시성 및 저장소 관리**: `WAL` 저널 모드, `auto_vacuum = INCREMENTAL`, `busy_timeout = 5000`을 적용하고, `AddChatCountsAsync`를 단일 트랜잭션 Prepared Statement `ON CONFLICT DO UPDATE`로, `ListFirstSeenAsync`를 SQLite 내부 `GROUP BY` 스트리밍 집계로 전환했다.
+- **로그인 시청자 자동 추적 및 선택적 보관 기간**: 치지직 OAuth 로그인 또는 `/recap` 접속 시 `tracked_viewers`에 본인 계정을 자동 등록해 등록된 시청자의 채팅만 집계하며, `Raider:Chat:RetentionDays`(기본 `null`, 무기한 보관) 설정 시 일 1회 일별 청크 삭제와 `incremental_vacuum`을 수행한다.
+- **무손실 마이그레이션 스크립트**: `scripts/migrate_chat_counts.py`를 추가해 원본 백업, `PRAGMA integrity_check`, `--sender-ids` 필터링, 5단계 정합성 검증을 지원한다.
+
+### 검증 결과.
+
+| 항목 | 결과 |
+| --- | --- |
+| 자동 테스트 | Playwright 제외 `dotnet test` 168개 통과. |
+| 코드 포맷 | `dotnet format --verify-no-changes` 통과. |
+| 빌드 | `dotnet build --no-restore -warnaserror` 경고 0. |
+
 ## v2.4.9. 2026-12-04.
 
 - **계약 테스트 및 린트 강제**: 아키텍처 의존 경계, 플랫폼 DTO 은닉, 금지 타입 접미사, `async`/`Async` 명명, 금지 패키지, 단일 CSS·다크 토큰·외부 폰트 CDN 금지, `Dockerfile`/`docker-compose.yml` 보안 제한, 홈 필터 쿼리 파라미터의 헤더 새로고침 폼 보존, `.editorconfig`(`EnforceCodeStyleInBuild`, `IDE1006`)을 기계적 검사로 전환했다.

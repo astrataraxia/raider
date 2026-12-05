@@ -55,6 +55,7 @@ public static class ChzzkAuthEndpoints
         string? state,
         ChzzkAuthClient auth,
         OauthStateStore states,
+        ChatCountStore store,
         CancellationToken cancellationToken)
     {
         context.Response.Cookies.Delete(StateCookie);
@@ -68,6 +69,8 @@ public static class ChzzkAuthEndpoints
         {
             return Results.Redirect("/recap?login=failed");
         }
+
+        await store.RegisterTrackedViewerAsync(user.ChannelId, cancellationToken);
 
         var identity = new ClaimsIdentity(
             [
