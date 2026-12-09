@@ -18,7 +18,7 @@ public sealed class StatusModel(
     ChzzkChatWorker chat,
     StatusLog log) : PageModel
 {
-    private static readonly TimeZoneInfo SeoulTimeZone = FindSeoulTimeZone();
+    private static readonly TimeZoneInfo SeoulTimeZone = SeoulCalendar.Zone;
 
     public string UptimeText { get; private set; } = "";
 
@@ -458,22 +458,6 @@ public sealed class StatusModel(
 
     private static string FormatClock(DateTimeOffset value, string format)
         => TimeZoneInfo.ConvertTime(value, SeoulTimeZone).ToString(format, CultureInfo.InvariantCulture);
-
-    private static TimeZoneInfo FindSeoulTimeZone()
-    {
-        try
-        {
-            return TimeZoneInfo.FindSystemTimeZoneById("Asia/Seoul");
-        }
-        catch (TimeZoneNotFoundException)
-        {
-            return TimeZoneInfo.FindSystemTimeZoneById("Korea Standard Time");
-        }
-        catch (InvalidTimeZoneException)
-        {
-            return TimeZoneInfo.FindSystemTimeZoneById("Korea Standard Time");
-        }
-    }
 
     public sealed record StatusRow(string Label, string Value);
 

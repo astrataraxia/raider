@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 using Raider.Web.Collection;
 using Raider.Web.Favorites;
 using Raider.Web.Live;
+using Raider.Web.Recap;
 
 namespace Raider.Web.Pages;
 
@@ -14,7 +15,7 @@ public sealed class IndexModel(SnapshotStore snapshots, CollectionRegistry regis
     private const int PageSize = 120;
 
     public const int EagerThumbnailCount = 8;
-    private static readonly TimeZoneInfo SeoulTimeZone = FindSeoulTimeZone();
+    private static readonly TimeZoneInfo SeoulTimeZone = SeoulCalendar.Zone;
 
     [BindProperty(SupportsGet = true)]
     public string? Platform { get; set; }
@@ -176,21 +177,5 @@ public sealed class IndexModel(SnapshotStore snapshots, CollectionRegistry regis
     public static string FormatSeoulTime(DateTimeOffset observedAt)
     {
         return TimeZoneInfo.ConvertTime(observedAt, SeoulTimeZone).ToString("HH:mm", CultureInfo.InvariantCulture);
-    }
-
-    private static TimeZoneInfo FindSeoulTimeZone()
-    {
-        try
-        {
-            return TimeZoneInfo.FindSystemTimeZoneById("Asia/Seoul");
-        }
-        catch (TimeZoneNotFoundException)
-        {
-            return TimeZoneInfo.FindSystemTimeZoneById("Korea Standard Time");
-        }
-        catch (InvalidTimeZoneException)
-        {
-            return TimeZoneInfo.FindSystemTimeZoneById("Korea Standard Time");
-        }
     }
 }

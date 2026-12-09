@@ -11,11 +11,8 @@ public sealed class ComposeContractTests
         var buildOverride = File.ReadAllText(Path.Combine(repositoryRoot, "docker-compose.build.yml"));
 
         Assert.Contains("raider-data-init:", compose, StringComparison.Ordinal);
-        Assert.Contains("mkdir -p /data/dp-keys;", compose, StringComparison.Ordinal);
-        Assert.Contains("chown app:app /data /data/dp-keys;", compose, StringComparison.Ordinal);
-        Assert.Contains("chown app:app /data/raider.db;", compose, StringComparison.Ordinal);
+        Assert.Contains("\"--init-data\", \"/data\"", compose, StringComparison.Ordinal);
         Assert.DoesNotContain("chown -R", compose, StringComparison.Ordinal);
-        Assert.Contains("exit 0", compose, StringComparison.Ordinal);
         Assert.Contains("condition: service_completed_successfully", compose, StringComparison.Ordinal);
         Assert.Contains("raider-data-init:", buildOverride, StringComparison.Ordinal);
         Assert.Contains("pull_policy: never", buildOverride, StringComparison.Ordinal);

@@ -12,6 +12,12 @@ using Raider.Web.Recap;
 using Raider.Web.Soop;
 using Raider.Web.Status;
 
+if (await ContainerCommands.TryRunAsync(args) is { } commandExitCode)
+{
+    Environment.ExitCode = commandExitCode;
+    return;
+}
+
 var builder = WebApplication.CreateBuilder(args);
 builder.Services
     .AddOptions<ChzzkOptions>()
@@ -27,6 +33,7 @@ builder.Services.AddSingleton(new ProcessStatus(TimeProvider.System));
 builder.Services.AddSingleton<StoreGate>();
 builder.Services.AddSingleton<StatusLog>();
 builder.Services.AddSingleton<CollectionRegistry>();
+builder.Services.AddHealthChecks().AddRaiderHealthChecks();
 builder.Services.AddRazorPages();
 builder.Services.Configure<HostOptions>(options =>
     options.BackgroundServiceExceptionBehavior = BackgroundServiceExceptionBehavior.Ignore);
@@ -137,9 +144,8 @@ app.MapRazorPages();
 app.MapFavoriteEndpoints();
 app.MapChzzkAuthEndpoints();
 app.MapGet("/favicon.ico", () => Results.Redirect("/favicon.svg"));
-app.MapGet("/health/live", () => Results.Ok());
-app.MapGet("/health/ready", (SnapshotStore snapshots) =>
-    snapshots.Current.IsReady ? Results.Ok() : Results.StatusCode(StatusCodes.Status503ServiceUnavailable));
+app.MapHealthChecks("/health/live", RaiderHealthChecks.CreateOptions(RaiderHealthChecks.LiveTag));
+app.MapHealthChecks("/health/ready", RaiderHealthChecks.CreateOptions(RaiderHealthChecks.ReadyTag));
 app.MapGet("/api/refresh/status", (CollectionRegistry registry, SnapshotStore snapshots) => Results.Json(new
 {
     isRefreshing = registry.IsAnyCollecting,

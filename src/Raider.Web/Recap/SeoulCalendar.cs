@@ -3,24 +3,31 @@ namespace Raider.Web.Recap;
 
 public static class SeoulCalendar
 {
-    private static readonly TimeZoneInfo Zone = Resolve();
+    public static TimeZoneInfo Zone { get; } = Resolve();
 
     public static DateOnly DateFrom(DateTimeOffset instant)
         => DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(instant, Zone).DateTime);
 
     private static TimeZoneInfo Resolve()
     {
-        try
+        foreach (var id in new[] { "Asia/Seoul", "Korea Standard Time" })
         {
-            return TimeZoneInfo.FindSystemTimeZoneById("Asia/Seoul");
+            try
+            {
+                return TimeZoneInfo.FindSystemTimeZoneById(id);
+            }
+            catch (TimeZoneNotFoundException)
+            {
+            }
+            catch (InvalidTimeZoneException)
+            {
+            }
         }
-        catch (TimeZoneNotFoundException)
-        {
-            return TimeZoneInfo.FindSystemTimeZoneById("Korea Standard Time");
-        }
-        catch (InvalidTimeZoneException)
-        {
-            return TimeZoneInfo.FindSystemTimeZoneById("Korea Standard Time");
-        }
+
+        return TimeZoneInfo.CreateCustomTimeZone(
+            "Asia/Seoul",
+            TimeSpan.FromHours(9),
+            "Korea Standard Time",
+            "Korea Standard Time");
     }
 }

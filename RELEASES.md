@@ -1,5 +1,20 @@
 # Raider 릴리스 기록.
 
+## v2.5.1. 2026-12-09.
+
+- **컨테이너 경량화 (Chiseled Distroless + 단일 RID Publish)**: 런타임 베이스를 `mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled`(digest 고정)으로 전환하고, `linux-x64` 단일 RID(`--no-self-contained`, 심볼/개발 설정 제외)로 게시해 불필요한 크로스 플랫폼 SQLite 바이너리(67MB)와 OS 레이어를 제거했다(`docker images` 465MB → 192MB, virtual 327MB → 133MB). `.dockerignore`를 보강하고 `.github/dependabot.yml`로 베이스 이미지 digest 주간 갱신을 추가했다.
+- **헬스 체크 개선**: `/health/live`, `/health/ready`를 ASP.NET Core Health Checks 기반(`Cache-Control: no-store`, 구조화 JSON)으로 전환해 프로세스 종료 상태, `StoreGate`, SQLite `SELECT 1;` 응답성, 플랫폼 수집 준비 상태를 검증한다. `Dockerfile`의 `bash /dev/tcp` 검사를 내장 exec-form 프로브(`dotnet Raider.Web.dll --healthcheck`)로 교체했다.
+- **Chiseled 호환성**: 시스템 `tzdata`가 없는 환경에서도 동작하도록 `SeoulCalendar.Zone`에 고정 UTC+9(`Asia/Seoul`) fallback을 통합하고, `docker-compose.yml`의 `raider-data-init`이 쉘 없이 내장 `--init-data /data` 명령으로 권한을 초기화하도록 변경했다.
+
+### 검증 결과.
+
+| 항목 | 결과 |
+| --- | --- |
+| 자동 테스트 | Playwright 제외 `dotnet test` 169개 통과. |
+| 코드 포맷 | `dotnet format --verify-no-changes` 통과. |
+| 빌드 | `dotnet build --no-restore -warnaserror` 경고 0. |
+| 컨테이너 검증 | Chiseled 이미지 로컬 빌드 및 `--read-only`/non-root 런타임, `--init-data`, `--healthcheck`, `/health/live`, `/health/ready`, `/`, `/status`, `/recap`, `SIGTERM` 종료 통과. |
+
 ## v2.5.0. 2026-12-05.
 
 - **SQLite `chat_day_counts` 스키마 최적화**: `chat_channels`·`chat_senders` surrogate `INTEGER` 매핑 테이블, `WITHOUT ROWID` 복합 PK `(channel_id, sender_id, date_ymd)`, `idx_chat_day_counts_sender` 보조 인덱스를 적용해 중복 저장과 Full Scan을 제거했다.
