@@ -1,0 +1,202 @@
+{{define "index.html"}}<!doctype html>
+<html lang="ko">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="text-scale" content="scale" />
+    <title>Raider - Live Radar</title>
+    <link rel="stylesheet" href="{{assetURL "/css/site.css"}}" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1.3.8" />
+    <link rel="shortcut icon" type="image/svg+xml" href="/favicon.svg?v=1.3.8" />
+</head>
+<body>
+    <a class="skip-link" href="#page-title">본문으로 건너뛰기</a>
+    <div class="visually-hidden" data-antiforgery-token><input type="hidden" name="__RequestVerificationToken" value="{{.Header.CSRFToken}}" /></div>
+    {{template "_site_header.html" .Header}}
+
+    <button type="button" class="favorites-mobile-toggle" aria-label="즐겨찾기 열기" aria-expanded="false" aria-controls="favorites-sidebar">즐겨찾기</button>
+    <button type="button" class="favorites-backdrop" aria-label="즐겨찾기 배경 닫기"></button>
+    <div class="app-layout">
+    <aside class="favorites-sidebar" id="favorites-sidebar" aria-label="즐겨찾기 방송인">
+        <div class="favorites-heading">
+            <strong>즐겨찾기</strong>
+            <div class="favorites-heading-actions">
+                <button type="button" class="favorites-add-category" title="새 카테고리 추가" aria-label="새 카테고리 추가">+</button>
+                <button type="button" class="favorites-collapse" aria-label="즐겨찾기 접기" aria-expanded="true" aria-controls="favorites-list">‹</button>
+            </div>
+        </div>
+        <p class="favorites-status" role="status">불러오는 중...</p>
+        <div class="favorites-list" id="favorites-list"></div>
+    </aside>
+    <main class="page-shell">
+        <div data-featured-slot>
+            {{if gt (len .FeaturedPicks) 0}}
+                {{template "_featured.html" .FeaturedPicks}}
+            {{end}}
+        </div>
+        <section class="hero" aria-labelledby="page-title">
+            <div><p class="eyebrow">LIVE RADAR</p><h1 id="page-title" tabindex="-1">지금 볼 방송을 찾아보세요.</h1><p class="hero-description">CHZZK과 SOOP의 현재 라이브를 한곳에 모았습니다.</p></div>
+            <div class="hero-stats" aria-label="현재 방송 통계"><div><span>검색 결과</span><strong>{{formatInt .TotalResultCount}}</strong></div><div><span>총 시청자</span><strong>{{formatInt .TotalViewers}}</strong></div></div>
+        </section>
+
+        <section class="controls" aria-label="방송 필터와 검색" data-selected-tag="{{.Tag}}">
+            <div class="controls-top">
+                <nav class="platform-filter" aria-label="플랫폼 필터">
+                    <a class="filter-button {{if and (eq .Platform "") (not .FavoritesOnly)}}is-active{{end}}" href="{{indexURL "" .Tag .Query false "" 0}}">전체</a>
+                    <a class="filter-button {{if eq .Platform "chzzk"}}is-active{{end}}" href="{{indexURL "chzzk" .Tag .Query .FavoritesOnly .SelectedCategory 0}}"><span class="platform-dot chzzk-dot" aria-hidden="true"></span>CHZZK</a>
+                    <a class="filter-button {{if eq .Platform "soop"}}is-active{{end}}" href="{{indexURL "soop" .Tag .Query .FavoritesOnly .SelectedCategory 0}}"><span class="platform-dot soop-dot" aria-hidden="true"></span>SOOP</a>
+                    <a class="filter-button {{if .FavoritesOnly}}is-active{{end}}" href="{{indexURL .Platform .Tag .Query (not .FavoritesOnly) "" 0}}"><span class="platform-dot fav-dot" aria-hidden="true"></span>즐겨찾기</a>
+                </nav>
+                <search>
+                    <form class="search-box" method="get" action="/">
+                        {{if .Platform}}<input type="hidden" name="platform" value="{{.Platform}}" />{{end}}
+                        {{if .Tag}}<input type="hidden" name="tag" value="{{.Tag}}" />{{end}}
+                        {{if .FavoritesOnly}}<input type="hidden" name="fav" value="true" />{{end}}
+                        {{if .SelectedCategory}}<input type="hidden" name="cat" value="{{.SelectedCategory}}" />{{end}}
+                        <label for="stream-search">검색</label>
+                        <input id="stream-search" name="q" type="search" value="{{.Query}}" placeholder="방송인, 제목 또는 태그 검색" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
+                        <button type="submit">검색</button>
+                    </form>
+                </search>
+            </div>
+
+            <div class="controls-tags">
+                <span class="tags-label">추천 태그:</span>
+                <div class="tag-filter" aria-label="인기 태그">
+                    <a class="tag-button {{if eq .Tag ""}}is-active{{end}}" href="{{indexURL .Platform "" .Query .FavoritesOnly .SelectedCategory 0}}">모든 태그</a>
+                    {{range $t := .PopularTags}}
+                        {{$active := eqFold $.Tag $t}}
+                        {{$nextTag := $t}}{{if $active}}{{$nextTag = ""}}{{end}}
+                        <a class="tag-button {{if $active}}is-active{{end}}" href="{{indexURL $.Platform $nextTag $.Query $.FavoritesOnly $.SelectedCategory 0}}">{{$t}}</a>
+                    {{end}}
+                    {{if gt (len .AllPopularTags) (len .PopularTags)}}
+                        <button type="button" class="tag-drawer-toggle" id="tag-toggle-btn" aria-expanded="false" aria-controls="tag-drawer">태그 더 보기 +</button>
+                    {{end}}
+                </div>
+            </div>
+
+            {{if gt (len .AllPopularTags) (len .PopularTags)}}
+                <div class="tag-drawer" id="tag-drawer" style="display: none;">
+                    <div class="tag-drawer-inner">
+                        {{range $t := .AllPopularTags}}
+                            {{$active := eqFold $.Tag $t}}
+                            {{$nextTag := $t}}{{if $active}}{{$nextTag = ""}}{{end}}
+                            <a class="tag-button {{if $active}}is-active{{end}}" href="{{indexURL $.Platform $nextTag $.Query $.FavoritesOnly $.SelectedCategory 0}}">{{$t}}</a>
+                        {{end}}
+                    </div>
+                </div>
+            {{end}}
+
+            {{if and .FavoritesOnly (gt (len .FavoriteCategories) 0)}}
+                <div class="controls-tags" style="margin-top: 8px;">
+                    <span class="tags-label">카테고리 필터:</span>
+                    <div class="tag-filter" aria-label="즐겨찾기 카테고리">
+                        <a class="tag-button {{if eq .SelectedCategory ""}}is-active{{end}}" href="{{indexURL .Platform .Tag .Query true "" 0}}">전체 카테고리</a>
+                        {{range $c := .FavoriteCategories}}
+                            {{$active := eqFold $.SelectedCategory $c}}
+                            {{$nextCat := $c}}{{if $active}}{{$nextCat = ""}}{{end}}
+                            <a class="tag-button {{if $active}}is-active{{end}}" href="{{indexURL $.Platform $.Tag $.Query true $nextCat 0}}">{{$c}}</a>
+                        {{end}}
+                    </div>
+                </div>
+            {{end}}
+
+            {{if or (ne .Platform "") (ne .Tag "") (ne .Query "") .FavoritesOnly (ne .SelectedCategory "")}}
+                <div class="active-filters" aria-label="적용된 필터">
+                    <span class="active-filters-label">적용된 필터:</span>
+                    {{if eq .Platform "chzzk"}}
+                        <a class="filter-chip chzzk" href="{{indexURL "" .Tag .Query .FavoritesOnly .SelectedCategory 0}}" aria-label="치지직 플랫폼 필터 해제">플랫폼: CHZZK <span class="chip-close">×</span></a>
+                    {{end}}
+                    {{if eq .Platform "soop"}}
+                        <a class="filter-chip soop" href="{{indexURL "" .Tag .Query .FavoritesOnly .SelectedCategory 0}}" aria-label="숲 플랫폼 필터 해제">플랫폼: SOOP <span class="chip-close">×</span></a>
+                    {{end}}
+                    {{if ne .Tag ""}}
+                        <a class="filter-chip tag" href="{{indexURL .Platform "" .Query .FavoritesOnly .SelectedCategory 0}}" aria-label="태그 필터 해제">태그: {{.Tag}} <span class="chip-close">×</span></a>
+                    {{end}}
+                    {{if ne .Query ""}}
+                        <a class="filter-chip query" href="{{indexURL .Platform .Tag "" .FavoritesOnly .SelectedCategory 0}}" aria-label="검색어 필터 해제">검색어: "{{.Query}}" <span class="chip-close">×</span></a>
+                    {{end}}
+                    {{if .FavoritesOnly}}
+                        <a class="filter-chip fav" href="{{indexURL .Platform .Tag .Query false "" 0}}" aria-label="즐겨찾기 필터 해제">즐겨찾기만 <span class="chip-close">×</span></a>
+                    {{end}}
+                    {{if ne .SelectedCategory ""}}
+                        <a class="filter-chip category" href="{{indexURL .Platform .Tag .Query true "" 0}}" aria-label="카테고리 필터 해제">카테고리: {{.SelectedCategory}} <span class="chip-close">×</span></a>
+                    {{end}}
+                    <a class="filter-clear-all" href="/" aria-label="모든 필터 초기화">초기화</a>
+                </div>
+            {{end}}
+        </section>
+
+        <div data-live-content data-refreshing="{{if .IsRefreshing}}true{{else}}false{{end}}" data-snapshot-version="{{.SnapshotVersion}}">
+            {{if and .HasConfigurationFailure (not .HasInitialFailure)}}
+                <aside class="notice-banner" role="status"><strong>{{.ConfigFailureText}} API 키가 설정되지 않았습니다.</strong><span>해당 플랫폼 방송을 수집할 수 없습니다.</span></aside>
+            {{end}}
+            {{if .HasPartialFailure}}
+                <aside class="notice-banner" role="status"><strong>일부 플랫폼 갱신이 지연되고 있습니다.</strong><span>마지막 정상 목록을 표시하며 자동으로 재시도 중입니다.</span></aside>
+            {{end}}
+            {{if .IsStale}}
+                <aside class="notice-banner" role="status"><strong>방송 목록이 오래되었습니다.</strong><span>플랫폼 갱신을 기다리고 있습니다.</span></aside>
+            {{end}}
+
+            <section class="section-heading" aria-labelledby="live-title"><div><p class="eyebrow">SORTED BY VIEWERS</p><h2 id="live-title">현재 인기 방송</h2></div><span>시청자 수 높은 순</span></section>
+
+            {{if .IsInitialCollection}}
+                <section class="state-panel"><h2>첫 방송 목록을 수집하고 있습니다.</h2><p>CHZZK과 SOOP의 현재 라이브를 확인하는 중입니다.</p><div class="skeleton-grid" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div></section>
+            {{else if .HasInitialFailure}}
+                {{if .HasConfigurationFailure}}
+                    <section class="state-panel"><h2>방송 목록을 가져오지 못했습니다.</h2><p>{{.ConfigFailureText}} API 키가 설정되지 않았습니다.</p></section>
+                {{else}}
+                    <section class="state-panel"><h2>첫 방송 목록을 가져오지 못했습니다.</h2><p>플랫폼 연결을 자동으로 재시도 중입니다.</p></section>
+                {{end}}
+            {{else if eq (len .Tiles) 0}}
+                <section class="state-panel"><h2>현재 방송을 찾지 못했습니다.</h2><p>다른 플랫폼, 태그 또는 검색어를 사용해 보세요.</p></section>
+            {{else}}
+                <section class="stream-grid" aria-label="현재 라이브 방송">
+                    {{range $tile := .Tiles}}
+                        {{template "_stream_tile.html" $tile}}
+                    {{end}}
+                </section>
+                {{if gt .TotalPages 1}}
+                    <nav class="pagination" aria-label="방송 목록 페이지">
+                        {{if gt .PageNumber 1}}
+                            <a href="{{indexURL .Platform .Tag .Query .FavoritesOnly .SelectedCategory (sub .PageNumber 1)}}">이전</a>
+                        {{end}}
+                        <span>{{.PageNumber}} / {{.TotalPages}}</span>
+                        {{if lt .PageNumber .TotalPages}}
+                            <a href="{{indexURL .Platform .Tag .Query .FavoritesOnly .SelectedCategory (add .PageNumber 1)}}">다음</a>
+                        {{end}}
+                    </nav>
+                {{end}}
+            {{end}}
+        </div>
+    </main>
+    </div>
+    <script type="importmap">
+    {
+      "imports": {
+        "#storage": "{{assetURL "/js/storage.js"}}",
+        "#favorites-api": "{{assetURL "/js/favorites-api.js"}}",
+        "#favorites-sidebar": "{{assetURL "/js/favorites-sidebar.js"}}",
+        "#favorites-list": "{{assetURL "/js/favorites-list.js"}}",
+        "#refresh": "{{assetURL "/js/refresh.js"}}",
+        "#tags": "{{assetURL "/js/tags.js"}}",
+        "#featured": "{{assetURL "/js/featured.js"}}"
+      }
+    }
+    </script>
+    <script type="module" src="{{assetURL "/js/home.js"}}"></script>
+    <dialog id="category-dialog" class="category-dialog" aria-labelledby="category-dialog-title" closedby="any">
+        <form method="dialog">
+            <h2 id="category-dialog-title">새 카테고리</h2>
+            <label for="category-name">카테고리 이름</label>
+            <input id="category-name" maxlength="100" required autocomplete="off" autocapitalize="none" spellcheck="false" />
+            <div class="dialog-actions">
+                <button value="cancel" formnovalidate>취소</button>
+                <button value="confirm">추가</button>
+            </div>
+        </form>
+    </dialog>
+</body>
+</html>
+{{end}}

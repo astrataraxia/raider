@@ -1,7 +1,8 @@
 # Raider
 
 - Before finishing, run:
-  - `dotnet test --filter "FullyQualifiedName!~Playwright"`
-  - `dotnet format --verify-no-changes`
-  - `dotnet build --no-restore -warnaserror`
+  - `go test -race ./...`
+  - `go vet ./...`
+  - `test -z "$(gofmt -l .)"`
+  - `go build ./...`
 - Do not call external APIs in automated tests or log credentials.

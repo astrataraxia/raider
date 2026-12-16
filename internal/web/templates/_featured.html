@@ -1,0 +1,58 @@
+{{define "_featured.html"}}
+{{$count := len .}}
+{{$multiple := ge $count 2}}
+{{$mosaic := ge $count 5}}
+<section data-featured>
+    <div class="featured-label">
+        <span>TODAY'S PICK</span>
+        <span class="sub-label">새로고침마다 고른 즐겨찾기 라이브</span>
+        <span class="label-rule" aria-hidden="true"></span>
+        <div class="carousel-controls" data-featured-controls {{if not $multiple}}hidden{{end}}>
+            <button type="button" data-step="-1" aria-label="이전 즐겨찾기">‹</button>
+            <span class="slide-count" data-featured-count>1 / {{$count}}</span>
+            <button type="button" data-step="1" aria-label="다음 즐겨찾기">›</button>
+        </div>
+        <p class="visually-hidden" role="status" data-featured-status></p>
+    </div>
+    <div class="featured-deck {{if $mosaic}}is-mosaic{{end}}" data-featured-slides data-count="{{$count}}">
+        {{range $index, $pick := .}}
+            <article class="featured-card {{if eq $index 0}}is-front{{end}}"
+                     {{if and $mosaic (lt $index 5)}}data-slot="{{$index}}"{{end}}
+                     data-featured-slide
+                     data-platform="{{$pick.Platform}}"
+                     data-platform-label="{{$pick.PlatformLabel}}"
+                     data-channel-id="{{$pick.ChannelID}}"
+                     data-name="{{$pick.StreamerName}}"
+                     data-title="{{$pick.Title}}"
+                     data-viewers="{{$pick.ViewerCount}}"
+                     data-watch="{{$pick.WatchURL}}"
+                     data-thumb="{{$pick.ThumbnailURL}}"
+                     data-line="{{$pick.Line}}"
+                     data-tags="{{joinTags $pick.Tags}}">
+                <a class="featured-face" href="{{$pick.WatchURL}}" target="_blank" rel="noopener noreferrer" {{if eq $index 0}}aria-current="true"{{end}} aria-label="{{$pick.StreamerName}} 방송 바로 보기">
+                    <span class="featured-media">
+                        {{if ne $pick.ThumbnailURL ""}}
+                            {{if eq $index 0}}
+                                <img class="featured-photo" src="{{$pick.ThumbnailURL}}" alt="" loading="eager" fetchpriority="high" decoding="async" />
+                            {{else}}
+                                <img class="featured-photo" src="{{$pick.ThumbnailURL}}" alt="" loading="lazy" decoding="async" />
+                            {{end}}
+                        {{else}}
+                            <span class="featured-fallback"></span>
+                        {{end}}
+                        <span class="featured-badges">
+                            <span class="live-pill">LIVE</span>
+                            <span class="featured-viewers">{{formatInt $pick.ViewerCount}}명</span>
+                        </span>
+                        <span class="featured-caption">
+                            <span class="featured-platform platform-{{$pick.Platform}}">{{$pick.PlatformLabel}}</span>
+                            <strong>{{$pick.StreamerName}}</strong>
+                        </span>
+                    </span>
+                </a>
+            </article>
+        {{end}}
+    </div>
+    <span hidden data-featured-slides-end></span>
+</section>
+{{end}}

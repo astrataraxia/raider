@@ -1,0 +1,101 @@
+{{define "status.html"}}<!doctype html>
+<html lang="ko">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="text-scale" content="scale" />
+    <title>서버 상태</title>
+    <link rel="stylesheet" href="{{assetURL "/css/site.css"}}" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1.3.8" />
+    <link rel="shortcut icon" type="image/svg+xml" href="/favicon.svg?v=1.3.8" />
+</head>
+<body>
+    <a class="skip-link" href="#page-title">본문으로 건너뛰기</a>
+    {{template "_site_header.html" .Header}}
+    <main class="status-page">
+        <section class="hero">
+            <div>
+                <p class="eyebrow">STATUS</p>
+                <h1 id="page-title" tabindex="-1">서버 상태</h1>
+                <p class="hero-description">수집, 채팅, 저장이 마지막에 어떻게 끝났는지입니다.</p>
+            </div>
+            <div class="hero-stats status-overview" aria-label="프로세스 요약">
+                <div><span>가동</span><strong>{{.UptimeText}}</strong></div>
+                <div><span>메모리</span><strong>{{.MemoryText}}</strong></div>
+                {{if ne .MemoryLimitText ""}}
+                    <div><span>한도</span><strong>{{.MemoryLimitText}}</strong></div>
+                {{end}}
+            </div>
+        </section>
+
+        {{if ne .Notice ""}}
+            <aside class="notice-banner" role="status"><strong>{{.Notice}}</strong></aside>
+        {{end}}
+
+        <section aria-labelledby="collect-heading">
+            <p class="section-label" id="collect-heading">수집</p>
+            <div class="status-grid">
+                {{range $p := .Platforms}}
+                    <article class="status-card">
+                        <header>
+                            <span class="platform-dot {{$p.DotClass}}" aria-hidden="true"></span>
+                            <h2>{{$p.Name}}</h2>
+                            <span class="status-pill {{$p.PillClass}}">{{$p.Pill}}</span>
+                        </header>
+                        <p class="status-lead">{{$p.Lead}}</p>
+                        <dl class="metrics">
+                            {{range $r := $p.Rows}}
+                                <div class="metric"><dt>{{$r.Label}}</dt><dd>{{$r.Value}}</dd></div>
+                            {{end}}
+                        </dl>
+                    </article>
+                {{end}}
+            </div>
+        </section>
+
+        <div class="status-grid">
+            <section class="status-card" aria-labelledby="chat-heading">
+                <header>
+                    <h2 id="chat-heading">{{.Chat.Title}}</h2>
+                    <span class="status-pill {{.Chat.PillClass}}">{{.Chat.Pill}}</span>
+                </header>
+                <p class="status-lead">{{.Chat.Lead}}</p>
+                <dl class="metrics">
+                    {{range $r := .Chat.Rows}}
+                        <div class="metric"><dt>{{$r.Label}}</dt><dd>{{$r.Value}}</dd></div>
+                    {{end}}
+                </dl>
+            </section>
+            <section class="status-card" aria-labelledby="storage-heading">
+                <header>
+                    <h2 id="storage-heading">{{.Storage.Title}}</h2>
+                    <span class="status-pill {{.Storage.PillClass}}">{{.Storage.Pill}}</span>
+                </header>
+                <p class="status-lead">{{.Storage.Lead}}</p>
+                <dl class="metrics">
+                    {{range $r := .Storage.Rows}}
+                        <div class="metric"><dt>{{$r.Label}}</dt><dd>{{$r.Value}}</dd></div>
+                    {{end}}
+                </dl>
+            </section>
+        </div>
+
+        <section aria-labelledby="log-heading">
+            <p class="section-label" id="log-heading">최근 경고</p>
+            <div class="status-card log-list">
+                {{if eq (len .Warnings) 0}}
+                    <p class="status-lead">최근 경고가 없습니다.</p>
+                {{else}}
+                    {{range $w := .Warnings}}
+                        <p class="log-line"><time datetime="{{$w.ISOTime}}">{{$w.DisplayTime}}</time><b>{{$w.Platform}}</b><span>{{$w.Operation}}</span><span>{{$w.ErrorKind}}</span></p>
+                    {{end}}
+                {{end}}
+            </div>
+        </section>
+
+        <p class="status-note">수집 주기(기본 10분) 동안은 직전 결과가 남습니다. 컨테이너가 꺼지면 이 페이지도 열리지 않고, 그때는 /health/live 가 실패합니다.</p>
+    </main>
+</body>
+</html>
+{{end}}

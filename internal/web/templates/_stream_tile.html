@@ -1,0 +1,40 @@
+{{define "_stream_tile.html"}}
+<article class="stream-card" data-broadcast-id="{{.Stream.BroadcastID}}" data-platform="{{.PlatformClass}}" data-channel-id="{{.Stream.ChannelID}}" data-streamer-name="{{.Stream.StreamerName}}">
+    <button type="button" class="favorite-toggle" aria-label="{{.Stream.StreamerName}} 즐겨찾기 추가" aria-pressed="false" title="즐겨찾기 추가">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.78 5.63 6.22.9-4.5 4.39 1.06 6.2L12 17.2l-5.56 2.92 1.06-6.2L3 9.53l6.22-.9L12 3z"/></svg>
+    </button>
+    <div class="thumbnail">
+        {{if ne .Stream.ThumbnailURL ""}}
+            {{if .Priority}}
+                <img src="{{.Stream.ThumbnailURL}}" alt="{{.Alt}}" loading="eager" fetchpriority="high" decoding="async" />
+            {{else if .Eager}}
+                <img src="{{.Stream.ThumbnailURL}}" alt="{{.Alt}}" loading="eager" decoding="async" />
+            {{else}}
+                <img src="{{.Stream.ThumbnailURL}}" alt="{{.Alt}}" loading="lazy" decoding="async" />
+            {{end}}
+        {{else}}
+            <div class="thumbnail-placeholder" role="img" aria-label="{{.Alt}}" data-default-thumbnail="true"><span>RAIDER</span></div>
+        {{end}}
+        <span class="tile-badges">
+            <span class="live-pill">LIVE</span>
+            <span class="viewer-badge">{{formatInt .Stream.ViewerCount}}명</span>
+        </span>
+        <div class="tile-caption">
+            <span class="tile-who">
+                <span class="platform-badge {{.PlatformClass}}">{{.PlatformUpper}}</span>
+                <strong>{{.Stream.StreamerName}}</strong>
+            </span>
+            <h3 class="tile-title">
+                <a class="stream-card-link" href="{{.Stream.WatchURL}}" target="_blank" rel="noopener noreferrer">{{.Stream.Title}}<span class="visually-hidden">, {{.Stream.StreamerName}} 방송, 외부 링크</span></a>
+            </h3>
+            {{if gt (len .TopTags) 0}}
+                <div class="card-tags" aria-label="방송 태그">
+                    {{range $tag := .TopTags}}
+                        <a class="card-tag-link" href="{{indexURL $.PlatformClass $tag "" false "" 0}}">{{$tag}}</a>
+                    {{end}}
+                </div>
+            {{end}}
+        </div>
+    </div>
+</article>
+{{end}}

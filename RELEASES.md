@@ -1,5 +1,12 @@
 # Raider 릴리스 기록.
 
+## v3.0.0. 2026-12-16.
+
+- **Go 백엔드 전면 재작성 및 C# 코드 제거**: 기존 ASP.NET Core(.NET 10) 백엔드를 Go 단일 바이너리(`net/http`, `html/template`, `modernc.org/sqlite`, `coder/websocket`)로 전환하고, 기존 API 스펙·환경변수(`RAIDER__*`)·SQLite 스키마·프론트엔드 DOM 계약을 그대로 유지했다.
+- **이미지·메모리 경량화 (`FROM scratch`)**: 정적 바이너리(`CGO_ENABLED=0`, `TARGETARCH` 멀티아키텍처 지원, `GOMEMLIMIT=96MiB`)와 `scratch` 베이스 이미지로 컨테이너 크기를 `193MB` → `20.5MB`(-89.4%), 실사용(CHZZK+SOOP 수집 완료 상태) 메모리를 `216.4MiB` → `34.79MiB`(-83.9%)로 줄였다.
+- **보안 및 운영 안정성 강화**: 공통 보안 응답 헤더(`X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`), 카테고리 JSON 요청 본문 `4KB` 제한(`413`), 루프백/사설 프록시 기반 `X-Forwarded-Proto` 검증, 정적 디렉터리 리스팅 차단(`404`), HTTP 서버 타임아웃(`ReadTimeout`/`WriteTimeout`/`IdleTimeout`)을 적용했다.
+- **호환 CLI 및 CI/CD 전환**: `--healthcheck`, `--init-data` 내장 명령과 `VERSION`(`3.0.0`) 기반 GitHub Actions(`gofmt`, `go vet`, `go test -race`, `go build`, Docker publish) 및 Dependabot(`gomod` + `docker`)을 적용했다.
+
 ## v2.5.1. 2026-12-09.
 
 - **컨테이너 경량화 (Chiseled Distroless + 단일 RID Publish)**: 런타임 베이스를 `mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled`(digest 고정)으로 전환하고, `linux-x64` 단일 RID(`--no-self-contained`, 심볼/개발 설정 제외)로 게시해 불필요한 크로스 플랫폼 SQLite 바이너리(67MB)와 OS 레이어를 제거했다(`docker images` 465MB → 192MB, virtual 327MB → 133MB). `.dockerignore`를 보강하고 `.github/dependabot.yml`로 베이스 이미지 digest 주간 갱신을 추가했다.

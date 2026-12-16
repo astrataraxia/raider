@@ -1,7 +1,0 @@
-<Project>
-  <PropertyGroup>
-    <Version>2.5.1</Version>
-    <Nullable>enable</Nullable>
-    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
-  </PropertyGroup>
-</Project>

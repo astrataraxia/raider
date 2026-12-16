@@ -14,7 +14,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-docker run --rm --user root --volume "$data_dir:/data" --entrypoint chown "$image" app:app /data
+docker run --rm --user root --volume "$data_dir:/data" --entrypoint /raider "$image" --init-data /data
 
 user="$(docker image inspect "$image" --format '{{.Config.User}}')"
 if [[ -z "$user" || "$user" == "0" || "$user" == "root" ]]; then

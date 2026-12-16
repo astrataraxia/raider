@@ -1,5 +1,3 @@
-**/bin/
-**/obj/
 .agent/
 .codex-work/
 .env
@@ -18,7 +16,6 @@ ENGINEERING.md
 PLAN.md
 README.md
 RELEASES.md
-Raider.slnx
 TestResults/
 fixtures/
 images/
@@ -26,6 +23,3 @@ plans/
 playwright-report/
 prototype/
 scripts/
-src/Raider.Web/appsettings.Development.json
-tests/
-tools/

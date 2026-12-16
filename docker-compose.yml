@@ -3,7 +3,7 @@ services:
     image: ${RAIDER_IMAGE:-raider:local}
     pull_policy: always
     user: root
-    entrypoint: ["dotnet", "Raider.Web.dll", "--init-data", "/data"]
+    entrypoint: ["/raider", "--init-data", "/data"]
     volumes:
       - "${RAIDER_DATA_PATH:-./data}:/data"
     restart: "no"
@@ -11,7 +11,7 @@ services:
       - no-new-privileges:true
     pids_limit: 64
     cpus: 0.25
-    mem_limit: 128m
+    mem_limit: 64m
 
   raider:
     container_name: raider-app
@@ -30,7 +30,6 @@ services:
       RAIDER__SOOP__CLIENTID: ${RAIDER__SOOP__CLIENTID}
       RAIDER__FAVORITES__DATABASEPATH: /data/raider.db
       ASPNETCORE_ENVIRONMENT: Production
-      DOTNET_SYSTEM_NET_DISABLEIPV6: "1"
     dns:
       - 8.8.8.8
       - 1.1.1.1
@@ -43,4 +42,4 @@ services:
       - /tmp:rw,noexec,nosuid,size=64m
     pids_limit: 128
     cpus: 1.0
-    mem_limit: 256m
+    mem_limit: 128m
