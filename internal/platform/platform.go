@@ -1,0 +1,315 @@
+package platform
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"github.com/astrataraxia/raider/internal/config"
+	"github.com/astrataraxia/raider/internal/live"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func doJSON(ctx context.Context, hc *http.Client, method, rawURL string, body []byte, headers map[string]string, name string, dst any) error {
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, r)
+	if err != nil {
+		return live.ClassifyRequestError(name, err, ctx)
+	}
+	req.Header.Set("User-Agent", "Raider/0.1")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return live.ClassifyRequestError(name, err, ctx)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return live.HTTPError(name, resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+		return live.NewError(live.ErrContract, name+" response contract was invalid.", err)
+	}
+	return nil
+}
+func defaults(hc *http.Client, baseURL, fallback string, now func() time.Time) (*http.Client, string, func() time.Time) {
+	if hc == nil {
+		hc = &http.Client{}
+	}
+	if strings.TrimSpace(baseURL) == "" {
+		baseURL = fallback
+	}
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	return hc, strings.TrimRight(baseURL, "/"), now
+}
+
+type ChzzkClient struct {
+	hc      *http.Client
+	baseURL string
+	opts    config.ChzzkOptions
+	now     func() time.Time
+}
+
+func NewChzzkClient(hc *http.Client, baseURL string, opts config.ChzzkOptions, now func() time.Time) *ChzzkClient {
+	hc, baseURL, now = defaults(hc, baseURL, "https://openapi.chzzk.naver.com", now)
+	return &ChzzkClient{hc, baseURL, opts, now}
+}
+func (c *ChzzkClient) Platform() live.Platform { return live.PlatformChzzk }
+func (c *ChzzkClient) Collect(ctx context.Context, publishPartial live.PartialPublisher) ([]live.Stream, error) {
+	if !c.opts.IsConfigured() {
+		return nil, live.NewError(live.ErrConfiguration, "CHZZK ClientId and ClientSecret are required.", nil)
+	}
+	headers := map[string]string{"Client-Id": c.opts.ClientID, "Client-Secret": c.opts.ClientSecret}
+	var streams []live.Stream
+	excluded, next, first := 0, "", true
+	for {
+		u := c.baseURL + "/open/v1/lives?size=20"
+		if next != "" {
+			u += "&next=" + url.QueryEscape(next)
+		}
+		var payload struct {
+			Code    int
+			Content *struct {
+				Data []struct {
+					LiveID                                                                      int64
+					LiveTitle, LiveThumbnailImageURL, LiveCategoryValue, ChannelID, ChannelName string
+					ConcurrentUserCount                                                         int
+					Tags                                                                        []string
+				}
+				Page *struct{ Next string }
+			}
+		}
+		if err := doJSON(ctx, c.hc, http.MethodGet, u, nil, headers, "CHZZK", &payload); err != nil {
+			return nil, err
+		}
+		if payload.Code != 200 || payload.Content == nil || payload.Content.Data == nil || payload.Content.Page == nil {
+			return nil, live.NewError(live.ErrContract, "CHZZK response contract was invalid.", nil)
+		}
+		for _, item := range payload.Content.Data {
+			tags := append([]string(nil), item.Tags...)
+			if strings.TrimSpace(item.LiveCategoryValue) != "" {
+				tags = append(tags, item.LiveCategoryValue)
+			}
+			thumb := strings.NewReplacer("{type}", "480", "{TYPE}", "480").Replace(item.LiveThumbnailImageURL)
+			st, err := live.NewStream(live.PlatformChzzk, strconv.FormatInt(item.LiveID, 10), item.ChannelID, item.ChannelName, item.LiveTitle, item.ConcurrentUserCount, thumb, "https://chzzk.naver.com/live/"+item.ChannelID, tags, c.now())
+			if item.LiveID <= 0 || err != nil {
+				excluded++
+				continue
+			}
+			streams = append(streams, st)
+		}
+		next = strings.TrimSpace(payload.Content.Page.Next)
+		if first && publishPartial != nil && len(streams) > 0 && next != "" {
+			publishPartial(live.OrderAndDeduplicate(streams))
+		}
+		first = false
+		if next == "" {
+			break
+		}
+	}
+	if excluded > 0 {
+		slog.Warn("Excluded invalid live streams", "platform", "Chzzk", "excludedCount", excluded)
+	}
+	return live.OrderAndDeduplicate(streams), nil
+}
+
+type ChzzkUser struct{ ChannelID, ChannelName string }
+
+func (c *ChzzkClient) CreateAuthorizationURL(state string) (string, error) {
+	if strings.TrimSpace(state) == "" || !c.opts.CanLogin() {
+		return "", fmt.Errorf("CHZZK login is not configured or state is empty")
+	}
+	q := url.Values{"clientId": {c.opts.ClientID}, "redirectUri": {c.opts.RedirectURI}, "state": {state}}
+	return "https://chzzk.naver.com/account-interlock?" + q.Encode(), nil
+}
+func (c *ChzzkClient) Exchange(ctx context.Context, code, state string) (*ChzzkUser, error) {
+	if strings.TrimSpace(code) == "" || strings.TrimSpace(state) == "" {
+		return nil, nil
+	}
+	body, err := json.Marshal(map[string]string{
+		"grantType": "authorization_code", "clientId": c.opts.ClientID, "clientSecret": c.opts.ClientSecret,
+		"code": code, "state": state, "redirectUri": c.opts.RedirectURI,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var tok struct {
+		AccessToken string
+		Content     struct{ AccessToken string }
+	}
+	if doJSON(ctx, c.hc, http.MethodPost, c.baseURL+"/auth/v1/token", body, map[string]string{
+		"Content-Type": "application/json", "Client-Id": c.opts.ClientID, "Client-Secret": c.opts.ClientSecret,
+	}, "CHZZK", &tok) != nil {
+		return nil, nil
+	}
+	token := firstNonEmpty(tok.AccessToken, tok.Content.AccessToken)
+	var me struct {
+		ChannelID, ChannelName, Nickname, Name string
+		Content                                struct{ ChannelID, ChannelName, Nickname, Name string }
+	}
+	if token == "" || doJSON(ctx, c.hc, http.MethodGet, c.baseURL+"/open/v1/users/me", nil, map[string]string{"Authorization": "Bearer " + token}, "CHZZK", &me) != nil {
+		return nil, nil
+	}
+	cid, name := firstNonEmpty(me.ChannelID, me.Content.ChannelID), firstNonEmpty(me.ChannelName, me.Content.ChannelName, me.Nickname, me.Content.Nickname, me.Name, me.Content.Name)
+	if cid == "" || name == "" {
+		return nil, nil
+	}
+	return &ChzzkUser{cid, name}, nil
+}
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+type SoopClient struct {
+	hc         *http.Client
+	baseURL    string
+	opts       config.SoopOptions
+	now        func() time.Time
+	retryDelay time.Duration
+}
+
+func NewSoopClient(hc *http.Client, baseURL string, opts config.SoopOptions, now func() time.Time) *SoopClient {
+	hc, baseURL, now = defaults(hc, baseURL, "https://openapi.sooplive.com", now)
+	return &SoopClient{hc, baseURL, opts, now, time.Second}
+}
+func (c *SoopClient) Platform() live.Platform { return live.PlatformSoop }
+func (c *SoopClient) Collect(ctx context.Context, publishPartial live.PartialPublisher) ([]live.Stream, error) {
+	if !c.opts.IsConfigured() {
+		return nil, live.NewError(live.ErrConfiguration, "SOOP ClientId is required.", nil)
+	}
+	totalCount, firstBroads, err := c.getPageWithRetry(ctx, 1)
+	if err != nil {
+		return nil, err
+	}
+	pageCount := int(math.Ceil(float64(totalCount) / 60))
+	if pageCount > 100 {
+		return nil, live.NewError(live.ErrContract, "SOOP response contract was invalid.", nil)
+	}
+	cats := c.getCategoryNames(ctx)
+	var streams []live.Stream
+	excluded := mapSoopBroadcasts(firstBroads, cats, c.now(), &streams)
+	if publishPartial != nil && len(streams) > 0 && pageCount > 1 {
+		publishPartial(live.OrderAndDeduplicate(streams))
+	}
+	for p := 2; p <= pageCount; p++ {
+		_, broads, err := c.getPageWithRetry(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		excluded += mapSoopBroadcasts(broads, cats, c.now(), &streams)
+	}
+	if excluded > 0 {
+		slog.Warn("Excluded invalid live streams", "platform", "Soop", "excludedCount", excluded)
+	}
+	return live.OrderAndDeduplicate(streams), nil
+}
+
+type soopBroadcast struct {
+	BroadcastNumber string `json:"broad_no"`
+	UserId          string `json:"user_id"`
+	UserNickname    string `json:"user_nick"`
+	Title           string `json:"broad_title"`
+	Thumbnail       string `json:"broad_thumb"`
+	TotalViewCount  string `json:"total_view_cnt"`
+	CategoryNumber  string `json:"broad_cate_no"`
+}
+type soopCategory struct {
+	Name     string         `json:"cate_name"`
+	Number   string         `json:"cate_no"`
+	Children []soopCategory `json:"child"`
+}
+
+func (c *SoopClient) getPageWithRetry(ctx context.Context, pageNo int) (int, []soopBroadcast, error) {
+	u := c.baseURL + "/broad/list?client_id=" + url.QueryEscape(c.opts.ClientID) + "&select_key=cate&order_type=broad_start&page_no=" + strconv.Itoa(pageNo)
+	for attempt := 1; ; attempt++ {
+		var p struct {
+			TotalCount *int            `json:"total_cnt"`
+			PageNumber string          `json:"page_no"`
+			Result     *int            `json:"result"`
+			Broadcasts []soopBroadcast `json:"broad"`
+		}
+		err := doJSON(ctx, c.hc, http.MethodGet, u, nil, nil, "SOOP", &p)
+		if err == nil {
+			if p.Result != nil && *p.Result < 0 {
+				kind := live.ErrContract
+				if *p.Result == -1104 {
+					kind = live.ErrAuthentication
+				}
+				return 0, nil, live.NewError(kind, "SOOP API returned negative result.", nil)
+			}
+			if rNo, convErr := strconv.Atoi(strings.TrimSpace(p.PageNumber)); convErr != nil || rNo != pageNo || p.TotalCount == nil || *p.TotalCount < 0 || p.Broadcasts == nil {
+				return 0, nil, live.NewError(live.ErrContract, "SOOP response contract was invalid.", nil)
+			}
+			return *p.TotalCount, p.Broadcasts, nil
+		}
+		ce := live.ClassifyRequestError("SOOP", err, ctx)
+		if attempt >= 3 || !ce.Kind.CanRetryImmediately() || ctx.Err() != nil {
+			return 0, nil, ce
+		}
+		if !live.Sleep(ctx, c.retryDelay) {
+			return 0, nil, live.ClassifyRequestError("SOOP", ctx.Err(), ctx)
+		}
+	}
+}
+func (c *SoopClient) getCategoryNames(ctx context.Context) map[string]string {
+	out := map[string]string{}
+	var p struct {
+		Categories []soopCategory `json:"broad_category"`
+	}
+	if doJSON(ctx, c.hc, http.MethodGet, c.baseURL+"/broad/category/list?client_id="+url.QueryEscape(c.opts.ClientID)+"&locale=ko_KR", nil, nil, "SOOP", &p) == nil {
+		var walk func([]soopCategory)
+		walk = func(cats []soopCategory) {
+			for _, cat := range cats {
+				if no, name := strings.TrimSpace(cat.Number), strings.TrimSpace(cat.Name); no != "" && name != "" && out[no] == "" {
+					out[no] = name
+				}
+				walk(cat.Children)
+			}
+		}
+		walk(p.Categories)
+	}
+	return out
+}
+func mapSoopBroadcasts(broadcasts []soopBroadcast, cats map[string]string, at time.Time, dst *[]live.Stream) int {
+	excluded := 0
+	for _, b := range broadcasts {
+		broadNo, userID := strings.TrimSpace(b.BroadcastNumber), strings.TrimSpace(b.UserId)
+		viewers, err := strconv.Atoi(strings.TrimSpace(b.TotalViewCount))
+		if err != nil || userID == "" {
+			excluded++
+			continue
+		}
+		var tags []string
+		if cat := cats[strings.TrimSpace(b.CategoryNumber)]; cat != "" {
+			tags = []string{cat}
+		}
+		thumb := strings.TrimSpace(b.Thumbnail)
+		if strings.HasPrefix(thumb, "//") {
+			thumb = "https:" + thumb
+		}
+		if st, err := live.NewStream(live.PlatformSoop, broadNo, broadNo, b.UserNickname, b.Title, viewers, thumb, "https://play.sooplive.com/"+url.PathEscape(userID)+"/"+url.PathEscape(broadNo), tags, at); err == nil {
+			*dst = append(*dst, st)
+		} else {
+			excluded++
+		}
+	}
+	return excluded
+}

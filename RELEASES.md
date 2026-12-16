@@ -1,5 +1,10 @@
 # Raider 릴리스 기록.
 
+## v3.0.1. 2026-12-16.
+
+- **프로덕션 Go 코드 다이어트 (-50.0%)**: 프로덕션 Go 코드를 5,318줄(26파일)에서 2,658줄(7파일)로 축소하고, C# 마이그레이션 잔재인 과분할 패키지(`live`+`collection`+`status`, `chzzk`+`soop`), 빈 스토어 래퍼(`FavoriteStore`/`ChatCountStore`/`FavoriteCatalog`), 1회성 ViewModel 구조체, `appsettings.json` 포인터 DTO 보일러플레이트를 정리했다.
+- **안티패턴 및 중첩 정리**: SQLite 매 쿼리 `sql.Open`/`Close` 반복을 단일 연결 풀(`SetMaxOpenConns(1)`, `busy_timeout = 5000`)로 전환하고, 세션 쿠키 AES-GCM cipher를 서버 초기화 시 1회 생성하도록 변경했다. `handleRecap`, `connectAndRead`, `ParseChatFrame`, `CollectOnce` 등의 깊은 중첩을 평탄화했다.
+
 ## v3.0.0. 2026-12-16.
 
 - **Go 백엔드 전면 재작성 및 C# 코드 제거**: 기존 ASP.NET Core(.NET 10) 백엔드를 Go 단일 바이너리(`net/http`, `html/template`, `modernc.org/sqlite`, `coder/websocket`)로 전환하고, 기존 API 스펙·환경변수(`RAIDER__*`)·SQLite 스키마·프론트엔드 DOM 계약을 그대로 유지했다.

@@ -15,12 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/astrataraxia/raider/internal/chzzk"
-	"github.com/astrataraxia/raider/internal/collection"
 	"github.com/astrataraxia/raider/internal/config"
 	"github.com/astrataraxia/raider/internal/live"
-	"github.com/astrataraxia/raider/internal/recap"
-	"github.com/astrataraxia/raider/internal/status"
+	"github.com/astrataraxia/raider/internal/platform"
 	"github.com/astrataraxia/raider/internal/store"
 )
 
@@ -28,37 +25,22 @@ func newTestServer(t *testing.T, cfg config.Config) (*Server, *httptest.Server) 
 	t.Helper()
 	ctx := context.Background()
 	dataDir := t.TempDir()
-	db, err := store.NewDB(filepath.Join(dataDir, "raider.db"))
+	cfg.Database.Path = filepath.Join(dataDir, "raider.db")
+	db, err := store.NewDB(cfg.Database.Path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = db.Close() })
 	if err := db.Initialize(ctx); err != nil {
 		t.Fatal(err)
 	}
-	favs := store.NewFavoriteStore(db)
-	chats := store.NewChatCountStore(db)
-	snaps := collection.NewSnapshotStore([]live.Platform{live.PlatformChzzk, live.PlatformSoop})
-	reg := collection.NewRegistry()
-	proc := status.NewProcessStatus(time.Now().UTC())
-	slog := status.NewStatusLog()
-	cat := store.NewFavoriteCatalog(favs, snaps, nil)
-	sec := NewSecurity(dataDir, nil)
-	oauth := recap.NewOAuthStateStore(nil)
-	auth := chzzk.NewAuthClient(nil, "", cfg.Chzzk)
-
 	srv, err := NewServer(Dependencies{
 		Config:     cfg,
 		DB:         db,
-		Favs:       favs,
-		Catalog:    cat,
-		Chats:      chats,
-		Snapshots:  snaps,
-		Registry:   reg,
-		ProcStatus: proc,
-		StatusLog:  slog,
-		AuthClient: auth,
-		OAuthState: oauth,
-		Security:   sec,
+		Snapshots:  live.NewSnapshotStore(live.AllPlatforms),
+		Registry:   live.NewRegistry(),
+		StatusLog:  live.NewStatusLog(),
+		AuthClient: platform.NewChzzkClient(nil, "", cfg.Chzzk, nil),
 		StaticDir:  filepath.Join("..", "..", "wwwroot"),
 	})
 	if err != nil {
@@ -80,19 +62,14 @@ func extractCSRF(t *testing.T, html string) string {
 }
 
 func TestHealthAndRefreshStatusAndPages(t *testing.T) {
-	cfg := config.Default()
-	srv, ts := newTestServer(t, cfg)
+	srv, ts := newTestServer(t, config.Default())
 
-	// /health/live -> 200, /health/ready -> 503 before initial snapshot
 	res, err := http.Get(ts.URL + "/health/live")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("/health/live = %d, want 200", res.StatusCode)
-	}
-	if cc := res.Header.Get("Cache-Control"); cc != "no-store" {
-		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	if res.StatusCode != http.StatusOK || res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("/health/live = %d cc=%q", res.StatusCode, res.Header.Get("Cache-Control"))
 	}
 	res.Body.Close()
 
@@ -105,11 +82,10 @@ func TestHealthAndRefreshStatusAndPages(t *testing.T) {
 	}
 	res.Body.Close()
 
-	// Seed snapshot for both platforms
 	now := time.Now().UTC()
 	st, _ := live.NewStream(live.PlatformChzzk, "123", "ch1", "Tester", "Playing Go", 1200, "https://img/1.jpg", "https://chzzk.naver.com/live/ch1", []string{"Go", "Dev"}, now)
-	srv.snapshots.ApplySuccess(live.PlatformChzzk, []live.Stream{st}, now, nil)
-	srv.snapshots.ApplySuccess(live.PlatformSoop, nil, now, nil)
+	srv.Snapshots.ApplySuccess(live.PlatformChzzk, []live.Stream{st}, now, nil)
+	srv.Snapshots.ApplySuccess(live.PlatformSoop, nil, now, nil)
 
 	res, err = http.Get(ts.URL + "/health/ready")
 	if err != nil {
@@ -120,7 +96,6 @@ func TestHealthAndRefreshStatusAndPages(t *testing.T) {
 	}
 	res.Body.Close()
 
-	// /api/refresh/status
 	res, err = http.Get(ts.URL + "/api/refresh/status")
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +116,6 @@ func TestHealthAndRefreshStatusAndPages(t *testing.T) {
 		t.Fatalf("unexpected refresh status: %+v", rs)
 	}
 
-	// GET /, /status, /recap, /css/site.css
 	for _, p := range []string{"/", "/status", "/recap", "/css/site.css"} {
 		r, err := http.Get(ts.URL + p)
 		if err != nil {
@@ -155,17 +129,15 @@ func TestHealthAndRefreshStatusAndPages(t *testing.T) {
 }
 
 func TestFavoritesCRUDAndCSRF(t *testing.T) {
-	cfg := config.Default()
-	srv, ts := newTestServer(t, cfg)
+	srv, ts := newTestServer(t, config.Default())
 	now := time.Now().UTC()
 	st, _ := live.NewStream(live.PlatformChzzk, "123", "ch1", "Tester", "Live", 500, "", "https://chzzk.naver.com/live/ch1", nil, now)
-	srv.snapshots.ApplySuccess(live.PlatformChzzk, []live.Stream{st}, now, nil)
-	srv.snapshots.ApplySuccess(live.PlatformSoop, nil, now, nil)
+	srv.Snapshots.ApplySuccess(live.PlatformChzzk, []live.Stream{st}, now, nil)
+	srv.Snapshots.ApplySuccess(live.PlatformSoop, nil, now, nil)
 
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
 
-	// GET / to receive CSRF cookie & token
 	res, err := client.Get(ts.URL + "/")
 	if err != nil {
 		t.Fatal(err)
@@ -174,7 +146,6 @@ func TestFavoritesCRUDAndCSRF(t *testing.T) {
 	res.Body.Close()
 	csrf := extractCSRF(t, string(bodyBytes))
 
-	// PUT without CSRF -> 400
 	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/favorites/chzzk/ch1", nil)
 	rNoCSRF, err := client.Do(req)
 	if err != nil {
@@ -185,7 +156,6 @@ func TestFavoritesCRUDAndCSRF(t *testing.T) {
 		t.Fatalf("PUT without CSRF = %d, want 400", rNoCSRF.StatusCode)
 	}
 
-	// PUT with CSRF -> 204
 	req, _ = http.NewRequest(http.MethodPut, ts.URL+"/api/favorites/chzzk/ch1", nil)
 	req.Header.Set("RequestVerificationToken", csrf)
 	rPut, err := client.Do(req)
@@ -197,7 +167,6 @@ func TestFavoritesCRUDAndCSRF(t *testing.T) {
 		t.Fatalf("PUT with CSRF = %d, want 204", rPut.StatusCode)
 	}
 
-	// PUT category -> 204
 	req, _ = http.NewRequest(http.MethodPut, ts.URL+"/api/favorites/chzzk/ch1/category", bytes.NewBufferString(`{"category":"게임"}`))
 	req.Header.Set("RequestVerificationToken", csrf)
 	req.Header.Set("Content-Type", "application/json")
@@ -210,7 +179,6 @@ func TestFavoritesCRUDAndCSRF(t *testing.T) {
 		t.Fatalf("PUT category = %d, want 204", rCat.StatusCode)
 	}
 
-	// GET /api/favorites -> verify live + category
 	rFavs, err := client.Get(ts.URL + "/api/favorites")
 	if err != nil {
 		t.Fatal(err)
@@ -224,7 +192,6 @@ func TestFavoritesCRUDAndCSRF(t *testing.T) {
 		t.Fatalf("unexpected favorites: %+v", favs)
 	}
 
-	// DELETE -> 204
 	req, _ = http.NewRequest(http.MethodDelete, ts.URL+"/api/favorites/chzzk/ch1", nil)
 	req.Header.Set("RequestVerificationToken", csrf)
 	rDel, err := client.Do(req)
@@ -241,12 +208,9 @@ func TestOAuthLoginRedirectAndMissingCreds(t *testing.T) {
 	cfg := config.Default()
 	_, ts := newTestServer(t, cfg)
 	client := &http.Client{
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
-	// Unconfigured OAuth -> 503
 	res, err := client.Get(ts.URL + "/auth/chzzk")
 	if err != nil {
 		t.Fatal(err)
@@ -256,12 +220,7 @@ func TestOAuthLoginRedirectAndMissingCreds(t *testing.T) {
 		t.Fatalf("/auth/chzzk unconfigured = %d, want 503", res.StatusCode)
 	}
 
-	// Configured OAuth -> 302 to chzzk.naver.com
-	cfg.Chzzk = config.ChzzkOptions{
-		ClientID:     "cid",
-		ClientSecret: "sec",
-		RedirectURI:  "http://localhost/auth/chzzk/callback",
-	}
+	cfg.Chzzk = config.ChzzkOptions{ClientID: "cid", ClientSecret: "sec", RedirectURI: "http://localhost/auth/chzzk/callback"}
 	_, ts2 := newTestServer(t, cfg)
 	res2, err := client.Get(ts2.URL + "/auth/chzzk")
 	if err != nil {
@@ -274,40 +233,31 @@ func TestOAuthLoginRedirectAndMissingCreds(t *testing.T) {
 }
 
 func TestSecurityHeadersDirListingBodyLimitAndForms(t *testing.T) {
-	cfg := config.Default()
-	srv, ts := newTestServer(t, cfg)
+	srv, ts := newTestServer(t, config.Default())
 	now := time.Now().UTC()
 	st, _ := live.NewStream(live.PlatformChzzk, "123", "ch1", "Tester", "Live", 500, "", "https://chzzk.naver.com/live/ch1", nil, now)
-	srv.snapshots.ApplySuccess(live.PlatformChzzk, []live.Stream{st}, now, nil)
-	srv.snapshots.ApplySuccess(live.PlatformSoop, nil, now, nil)
+	srv.Snapshots.ApplySuccess(live.PlatformChzzk, []live.Stream{st}, now, nil)
+	srv.Snapshots.ApplySuccess(live.PlatformSoop, nil, now, nil)
 
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{
-		Jar: jar,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Jar:           jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
-	// 1. Security headers on / and /api/favorites
 	for _, ep := range []string{"/", "/api/favorites"} {
 		res, err := client.Get(ts.URL + ep)
 		if err != nil {
 			t.Fatal(err)
 		}
 		res.Body.Close()
-		if res.Header.Get("X-Content-Type-Options") != "nosniff" {
-			t.Fatalf("%s missing X-Content-Type-Options", ep)
-		}
-		if res.Header.Get("Referrer-Policy") != "strict-origin-when-cross-origin" {
-			t.Fatalf("%s missing Referrer-Policy", ep)
-		}
-		if res.Header.Get("X-Frame-Options") != "DENY" {
-			t.Fatalf("%s missing X-Frame-Options", ep)
+		if res.Header.Get("X-Content-Type-Options") != "nosniff" ||
+			res.Header.Get("Referrer-Policy") != "strict-origin-when-cross-origin" ||
+			res.Header.Get("X-Frame-Options") != "DENY" {
+			t.Fatalf("%s missing security headers", ep)
 		}
 	}
 
-	// 2. Directory listing blocked on /js/ and /css/
 	for _, dirPath := range []string{"/js/", "/css/"} {
 		res, err := client.Get(ts.URL + dirPath)
 		if err != nil {
@@ -319,7 +269,6 @@ func TestSecurityHeadersDirListingBodyLimitAndForms(t *testing.T) {
 		}
 	}
 
-	// 3. Oversized JSON body -> 413
 	res, err := client.Get(ts.URL + "/")
 	if err != nil {
 		t.Fatal(err)
@@ -341,9 +290,7 @@ func TestSecurityHeadersDirListingBodyLimitAndForms(t *testing.T) {
 		t.Fatalf("oversized body = %d, want 413", rBig.StatusCode)
 	}
 
-	// 4. POST /?handler=Refresh without CSRF -> 400, with CSRF -> 302 preserving query
-	formNoCSRF := url.Values{"platform": {"chzzk"}}
-	rRefBad, err := client.PostForm(ts.URL+"/?handler=Refresh", formNoCSRF)
+	rRefBad, err := client.PostForm(ts.URL+"/?handler=Refresh", url.Values{"platform": {"chzzk"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,12 +299,7 @@ func TestSecurityHeadersDirListingBodyLimitAndForms(t *testing.T) {
 		t.Fatalf("Refresh without CSRF = %d, want 400", rRefBad.StatusCode)
 	}
 
-	formWithCSRF := url.Values{
-		"__RequestVerificationToken": {csrf},
-		"platform":                   {"chzzk"},
-		"q":                          {"test"},
-	}
-	rRefOK, err := client.PostForm(ts.URL+"/?handler=Refresh", formWithCSRF)
+	rRefOK, err := client.PostForm(ts.URL+"/?handler=Refresh", url.Values{"__RequestVerificationToken": {csrf}, "platform": {"chzzk"}, "q": {"test"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +308,6 @@ func TestSecurityHeadersDirListingBodyLimitAndForms(t *testing.T) {
 		t.Fatalf("Refresh with CSRF = %d %q", rRefOK.StatusCode, rRefOK.Header.Get("Location"))
 	}
 
-	// 5. POST /auth/logout without CSRF -> 400, with CSRF -> 302 /
 	rLogBad, err := client.PostForm(ts.URL+"/auth/logout", url.Values{})
 	if err != nil {
 		t.Fatal(err)
