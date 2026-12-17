@@ -1,10 +1,10 @@
-package recap
+package service
 
 import (
 	"testing"
 	"time"
 
-	"github.com/astrataraxia/raider/internal/store"
+	"github.com/astrataraxia/raider/internal/model"
 )
 
 func TestChatFrameAndServerNumber(t *testing.T) {
@@ -47,14 +47,14 @@ func TestOAuthStateStore(t *testing.T) {
 }
 
 func TestBuildViewerRecap(t *testing.T) {
-	days := []store.ViewerDayCount{
+	days := []model.ViewerDayCount{
 		{ChannelID: "c1", DateYMD: 20261214, Count: 10},
 		{ChannelID: "c1", DateYMD: 20261216, Count: 5},
 		{ChannelID: "c2", DateYMD: 20261215, Count: 2},
 		{ChannelID: "c3", DateYMD: 20261215, Count: 1},
 	}
 	bDays := []string{"2026-12-14", "2026-12-15", "2026-12-16"}
-	firstSeen := []store.SenderFirstSeen{
+	firstSeen := []model.SenderFirstSeen{
 		{SenderChannelID: "me", FirstSeenYMD: 20261214},
 		{SenderChannelID: "other", FirstSeenYMD: 20261215},
 	}

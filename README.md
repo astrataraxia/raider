@@ -26,7 +26,7 @@ go run ./cmd/raider
 
 ## Docker Compose 실행.
 
-Docker Compose v2를 사용한다. 이미지가 레지스트리에 게시된 후 다른 컴퓨터에는 `docker-compose.yml`과 `.env`만 있으면 된다. `.env.example`을 `.env`로 복사하고 이미지 주소와 인증정보를 입력한다.
+Docker Compose v2를 사용한다. 이미지가 레지스트리에 게시된 후 다른 컴퓨터에는 `docker-compose.yml`과 `.env`만 있으면 된다. `configs/.env.example`을 루트의 `.env`로 복사하고 이미지 주소와 인증정보를 입력한다.
 
 ```bash
 docker compose pull

@@ -1,4 +1,4 @@
-package store
+package repository
 
 import (
 	"cmp"
@@ -6,13 +6,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/astrataraxia/raider/internal/live"
-	_ "modernc.org/sqlite"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/astrataraxia/raider/internal/model"
+	_ "modernc.org/sqlite"
 )
 
 const schemaSQL = `
@@ -51,8 +52,10 @@ func NewDB(path string) (*DB, error) {
 	}
 	return &DB{path, conn}, nil
 }
+
 func (d *DB) Path() string { return d.path }
 func (d *DB) Close() error { return d.sql.Close() }
+
 func (d *DB) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
@@ -64,6 +67,7 @@ func (d *DB) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	}
 	return tx.Commit()
 }
+
 func (d *DB) Initialize(ctx context.Context) error {
 	var legacy int
 	if d.sql.QueryRowContext(ctx, `SELECT 1 FROM pragma_table_info('chat_day_counts') WHERE lower(name) = 'sender_channel_id' LIMIT 1;`).Scan(&legacy) == nil {
@@ -75,10 +79,12 @@ func (d *DB) Initialize(ctx context.Context) error {
 	_, _ = d.sql.ExecContext(ctx, "ALTER TABLE favorites ADD COLUMN category TEXT NOT NULL DEFAULT '기본';")
 	return nil
 }
+
 func (d *DB) CheckWritable(ctx context.Context) error {
 	var one int
 	return d.sql.QueryRowContext(ctx, "SELECT 1;").Scan(&one)
 }
+
 func queryRows[T any](ctx context.Context, db *DB, scan func(*sql.Rows) (T, bool, error), q string, args ...any) ([]T, error) {
 	rows, err := db.sql.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -96,58 +102,31 @@ func queryRows[T any](ctx context.Context, db *DB, scan func(*sql.Rows) (T, bool
 	return out, rows.Err()
 }
 
-type Favorite struct {
-	Platform                          live.Platform
-	ChannelID, StreamerName, Category string
-	CreatedAtUTC, UpdatedAtUTC        time.Time
-}
-type FavoriteView struct {
-	Platform     string `json:"platform"`
-	ChannelID    string `json:"channelId"`
-	StreamerName string `json:"streamerName"`
-	Status       string `json:"status"`
-	WatchURL     string `json:"watchUrl"`
-	ViewerCount  *int   `json:"viewerCount"`
-	Category     string `json:"category"`
-}
-type ChatDelta struct {
-	ChannelID, SenderChannelID string
-	DateYMD                    int
-	Delta                      int64
-}
-type ViewerDayCount struct {
-	ChannelID string
-	DateYMD   int
-	Count     int64
-}
-type SenderFirstSeen struct {
-	SenderChannelID string
-	FirstSeenYMD    int
+func validKey(p model.Platform, cid string) bool {
+	return (p == model.PlatformChzzk || p == model.PlatformSoop) && strings.TrimSpace(cid) != ""
 }
 
-func validKey(p live.Platform, cid string) bool {
-	return (p == live.PlatformChzzk || p == live.PlatformSoop) && strings.TrimSpace(cid) != ""
-}
-func (d *DB) ListFavorites(ctx context.Context) ([]Favorite, error) {
-	out, err := queryRows(ctx, d, func(r *sql.Rows) (Favorite, bool, error) {
+func (d *DB) ListFavorites(ctx context.Context) ([]model.Favorite, error) {
+	out, err := queryRows(ctx, d, func(r *sql.Rows) (model.Favorite, bool, error) {
 		var pStr, cid, name, cat, cStr, uStr string
 		if err := r.Scan(&pStr, &cid, &name, &cat, &cStr, &uStr); err != nil {
-			return Favorite{}, false, err
+			return model.Favorite{}, false, err
 		}
-		plat, err := live.ParsePlatform(pStr)
+		plat, err := model.ParsePlatform(pStr)
 		if err != nil {
-			return Favorite{}, false, nil
+			return model.Favorite{}, false, nil
 		}
 		c, _ := time.Parse(time.RFC3339Nano, cStr)
 		u, _ := time.Parse(time.RFC3339Nano, uStr)
-		return Favorite{plat, cid, name, cmp.Or(cat, "기본"), c, u}, true, nil
+		return model.Favorite{Platform: plat, ChannelID: cid, StreamerName: name, Category: cmp.Or(cat, "기본"), CreatedAtUTC: c, UpdatedAtUTC: u}, true, nil
 	}, `SELECT Platform, channel_id, streamer_name, category, created_at_utc, updated_at_utc FROM Favorites;`)
-	slices.SortFunc(out, func(a, b Favorite) int {
+	slices.SortFunc(out, func(a, b model.Favorite) int {
 		return cmp.Or(cmp.Compare(a.StreamerName, b.StreamerName), cmp.Compare(a.Platform.Order(), b.Platform.Order()), cmp.Compare(a.ChannelID, b.ChannelID))
 	})
 	return out, err
 }
-func (d *DB) UpsertFavorite(ctx context.Context, fav Favorite) error {
+
+func (d *DB) UpsertFavorite(ctx context.Context, fav model.Favorite) error {
 	if !validKey(fav.Platform, fav.ChannelID) || strings.TrimSpace(fav.StreamerName) == "" {
 		return fmt.Errorf("invalid favorite")
 	}
@@ -157,14 +136,16 @@ func (d *DB) UpsertFavorite(ctx context.Context, fav Favorite) error {
 		string(fav.Platform), fav.ChannelID, fav.StreamerName, cmp.Or(strings.TrimSpace(fav.Category), "기본"), now, now)
 	return err
 }
-func (d *DB) DeleteFavorite(ctx context.Context, p live.Platform, cid string) error {
+
+func (d *DB) DeleteFavorite(ctx context.Context, p model.Platform, cid string) error {
 	if !validKey(p, cid) {
 		return fmt.Errorf("invalid favorite key")
 	}
 	_, err := d.sql.ExecContext(ctx, `DELETE FROM Favorites WHERE LOWER(Platform) = ? AND channel_id = ?;`, string(p), cid)
 	return err
 }
-func (d *DB) UpdateFavoriteCategory(ctx context.Context, p live.Platform, cid, category string) error {
+
+func (d *DB) UpdateFavoriteCategory(ctx context.Context, p model.Platform, cid, category string) error {
 	if !validKey(p, cid) || strings.TrimSpace(category) == "" {
 		return fmt.Errorf("invalid category update")
 	}
@@ -172,16 +153,17 @@ func (d *DB) UpdateFavoriteCategory(ctx context.Context, p live.Platform, cid, c
 		strings.TrimSpace(category), time.Now().UTC().Format(time.RFC3339Nano), string(p), cid)
 	return err
 }
-func (d *DB) ListFavoriteViews(ctx context.Context, snap *live.Snapshot, now time.Time) ([]FavoriteView, error) {
+
+func (d *DB) ListFavoriteViews(ctx context.Context, snap *model.Snapshot, now time.Time) ([]model.FavoriteView, error) {
 	favs, err := d.ListFavorites(ctx)
 	if err != nil {
 		return nil, err
 	}
 	type key struct {
-		p  live.Platform
+		p  model.Platform
 		id string
 	}
-	streams := map[key]live.Stream{}
+	streams := map[key]model.Stream{}
 	for _, st := range snap.Platforms {
 		src := st.Streams
 		if st.IsPartial {
@@ -193,17 +175,17 @@ func (d *DB) ListFavoriteViews(ctx context.Context, snap *live.Snapshot, now tim
 			}
 		}
 	}
-	views := make([]FavoriteView, 0, len(favs))
+	views := make([]model.FavoriteView, 0, len(favs))
 	for _, f := range favs {
 		st, s := snap.Platforms[f.Platform], streams[key{f.Platform, f.ChannelID}]
 		isLive, status := s.ChannelID != "", "live"
-		if !st.IsPartial && (st.Error != nil || st.LastSuccessAt == nil || now.Sub(*st.LastSuccessAt) > live.StaleAfter) {
+		if !st.IsPartial && (st.Error != nil || st.LastSuccessAt == nil || now.Sub(*st.LastSuccessAt) > model.StaleAfter) {
 			status = "delayed"
 		} else if !isLive {
 			status = "offline"
 		}
 		watchURL := "https://www.sooplive.com/station/" + f.ChannelID
-		if f.Platform == live.PlatformChzzk {
+		if f.Platform == model.PlatformChzzk {
 			watchURL = "https://chzzk.naver.com/live/" + f.ChannelID
 		}
 		if isLive && s.WatchURL != "" {
@@ -214,14 +196,23 @@ func (d *DB) ListFavoriteViews(ctx context.Context, snap *live.Snapshot, now tim
 			v := s.ViewerCount
 			viewers = &v
 		}
-		views = append(views, FavoriteView{string(f.Platform), f.ChannelID, f.StreamerName, status, watchURL, viewers, f.Category})
+		views = append(views, model.FavoriteView{
+			Platform:     string(f.Platform),
+			ChannelID:    f.ChannelID,
+			StreamerName: f.StreamerName,
+			Status:       status,
+			WatchURL:     watchURL,
+			ViewerCount:  viewers,
+			Category:     f.Category,
+		})
 	}
 	rank := map[string]int{"live": 0, "offline": 1, "delayed": 2}
-	slices.SortFunc(views, func(a, b FavoriteView) int {
+	slices.SortFunc(views, func(a, b model.FavoriteView) int {
 		return cmp.Or(cmp.Compare(rank[a.Status], rank[b.Status]), cmp.Compare(strings.ToLower(a.StreamerName), strings.ToLower(b.StreamerName)), cmp.Compare(a.Platform, b.Platform), cmp.Compare(a.ChannelID, b.ChannelID))
 	})
 	return views, nil
 }
+
 func (d *DB) RegisterTrackedViewer(ctx context.Context, id string, at time.Time) error {
 	if id == "" {
 		return nil
@@ -229,6 +220,7 @@ func (d *DB) RegisterTrackedViewer(ctx context.Context, id string, at time.Time)
 	_, err := d.sql.ExecContext(ctx, `INSERT OR IGNORE INTO tracked_viewers (sender_channel_id, tracked_at_utc) VALUES (?, ?);`, id, at.UTC().Format(time.RFC3339Nano))
 	return err
 }
+
 func (d *DB) ListTrackedViewers(ctx context.Context) (map[string]struct{}, error) {
 	ids, err := queryRows(ctx, d, func(r *sql.Rows) (string, bool, error) { var id string; return id, true, r.Scan(&id) }, `SELECT sender_channel_id FROM tracked_viewers;`)
 	out := make(map[string]struct{}, len(ids))
@@ -237,6 +229,7 @@ func (d *DB) ListTrackedViewers(ctx context.Context) (map[string]struct{}, error
 	}
 	return out, err
 }
+
 func (d *DB) RecordBroadcastDays(ctx context.Context, channelIDs []string, dateKST string) error {
 	if len(channelIDs) == 0 || dateKST == "" {
 		return nil
@@ -250,6 +243,7 @@ func (d *DB) RecordBroadcastDays(ctx context.Context, channelIDs []string, dateK
 		return nil
 	})
 }
+
 func upsertID(ctx context.Context, tx *sql.Tx, cache map[string]int64, table, col, val string) (int64, error) {
 	if id, ok := cache[val]; ok {
 		return id, nil
@@ -262,7 +256,8 @@ func upsertID(ctx context.Context, tx *sql.Tx, cache map[string]int64, table, co
 	cache[val] = id
 	return id, err
 }
-func (d *DB) IncrementChatCounts(ctx context.Context, deltas []ChatDelta) error {
+
+func (d *DB) IncrementChatCounts(ctx context.Context, deltas []model.ChatDelta) error {
 	if len(deltas) == 0 {
 		return nil
 	}
@@ -288,22 +283,26 @@ func (d *DB) IncrementChatCounts(ctx context.Context, deltas []ChatDelta) error 
 		return nil
 	})
 }
-func (d *DB) QueryViewerCounts(ctx context.Context, senderID string) ([]ViewerDayCount, error) {
-	return queryRows(ctx, d, func(r *sql.Rows) (ViewerDayCount, bool, error) {
-		var v ViewerDayCount
+
+func (d *DB) QueryViewerCounts(ctx context.Context, senderID string) ([]model.ViewerDayCount, error) {
+	return queryRows(ctx, d, func(r *sql.Rows) (model.ViewerDayCount, bool, error) {
+		var v model.ViewerDayCount
 		return v, true, r.Scan(&v.ChannelID, &v.DateYMD, &v.Count)
 	}, `SELECT ch.channel_id, d.date_ymd, d.count FROM chat_day_counts d JOIN chat_channels ch ON ch.id = d.channel_id JOIN chat_senders sn ON sn.id = d.sender_id WHERE sn.sender_channel_id = ? ORDER BY d.date_ymd ASC, ch.channel_id ASC;`, senderID)
 }
+
 func (d *DB) QueryBroadcastDays(ctx context.Context, channelID string) ([]string, error) {
 	return queryRows(ctx, d, func(r *sql.Rows) (string, bool, error) { var day string; return day, true, r.Scan(&day) },
 		`SELECT date_kst FROM broadcast_days WHERE channel_id = ? ORDER BY date_kst ASC;`, channelID)
 }
-func (d *DB) QueryChannelFirstSeen(ctx context.Context, channelID string) ([]SenderFirstSeen, error) {
-	return queryRows(ctx, d, func(r *sql.Rows) (SenderFirstSeen, bool, error) {
-		var v SenderFirstSeen
+
+func (d *DB) QueryChannelFirstSeen(ctx context.Context, channelID string) ([]model.SenderFirstSeen, error) {
+	return queryRows(ctx, d, func(r *sql.Rows) (model.SenderFirstSeen, bool, error) {
+		var v model.SenderFirstSeen
 		return v, true, r.Scan(&v.SenderChannelID, &v.FirstSeenYMD)
 	}, `SELECT s.sender_channel_id, fs.first_seen FROM (SELECT d.sender_id, MIN(d.date_ymd) AS first_seen FROM chat_day_counts d WHERE d.channel_id = (SELECT id FROM chat_channels WHERE channel_id = ?) GROUP BY d.sender_id) fs JOIN chat_senders s ON s.id = fs.sender_id ORDER BY fs.first_seen ASC, s.sender_channel_id ASC;`, channelID)
 }
+
 func (d *DB) PruneExpiredChat(ctx context.Context, cutoffYMD int, cutoffText string) error {
 	if err := d.withTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM chat_day_counts WHERE date_ymd < ?;`, cutoffYMD); err != nil {

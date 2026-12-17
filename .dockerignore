@@ -17,7 +17,8 @@ PLAN.md
 README.md
 RELEASES.md
 TestResults/
-fixtures/
+configs/
+test/
 images/
 plans/
 playwright-report/

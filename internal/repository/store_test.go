@@ -1,4 +1,4 @@
-package store
+package repository
 
 import (
 	"context"
@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/astrataraxia/raider/internal/live"
+	"github.com/astrataraxia/raider/internal/model"
 )
 
 func TestStoreSchemaAndFavoritesCatalog(t *testing.T) {
@@ -21,23 +21,28 @@ func TestStoreSchemaAndFavoritesCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := db.UpsertFavorite(ctx, Favorite{Platform: live.PlatformChzzk, ChannelID: "c1", StreamerName: "Alpha"}); err != nil {
+	if err := db.UpsertFavorite(ctx, model.Favorite{Platform: model.PlatformChzzk, ChannelID: "c1", StreamerName: "Alpha"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UpsertFavorite(ctx, Favorite{Platform: live.PlatformSoop, ChannelID: "b2", StreamerName: "Beta"}); err != nil {
+	if err := db.UpsertFavorite(ctx, model.Favorite{Platform: model.PlatformSoop, ChannelID: "b2", StreamerName: "Beta"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UpdateFavoriteCategory(ctx, live.PlatformChzzk, "c1", "게임"); err != nil {
+	if err := db.UpdateFavoriteCategory(ctx, model.PlatformChzzk, "c1", "게임"); err != nil {
 		t.Fatal(err)
 	}
 
-	snaps := live.NewSnapshotStore(live.AllPlatforms)
 	now := time.Now().UTC()
-	st1, _ := live.NewStream(live.PlatformChzzk, "l1", "c1", "Alpha", "Playing", 500, "", "https://chzzk.naver.com/live/c1", nil, now)
-	snaps.ApplySuccess(live.PlatformChzzk, []live.Stream{st1}, now, nil)
-	snaps.ApplySuccess(live.PlatformSoop, nil, now, nil)
+	st1, _ := model.NewStream(model.PlatformChzzk, "l1", "c1", "Alpha", "Playing", 500, "", "https://chzzk.naver.com/live/c1", nil, now)
+	snap := &model.Snapshot{
+		Streams: []model.Stream{st1},
+		Platforms: map[model.Platform]model.PlatformState{
+			model.PlatformChzzk: {Platform: model.PlatformChzzk, Streams: []model.Stream{st1}, SettledStreams: []model.Stream{st1}, LastSuccessAt: &now, LastAttemptAt: &now},
+			model.PlatformSoop:  {Platform: model.PlatformSoop, LastSuccessAt: &now, LastAttemptAt: &now},
+		},
+		ObservedAt: now,
+	}
 
-	views, err := db.ListFavoriteViews(ctx, snaps.Current(), now)
+	views, err := db.ListFavoriteViews(ctx, snap, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +56,7 @@ func TestStoreSchemaAndFavoritesCatalog(t *testing.T) {
 		t.Fatalf("unexpected second favorite view: %+v", views[1])
 	}
 
-	if err := db.DeleteFavorite(ctx, live.PlatformSoop, "b2"); err != nil {
+	if err := db.DeleteFavorite(ctx, model.PlatformSoop, "b2"); err != nil {
 		t.Fatal(err)
 	}
 	list, err := db.ListFavorites(ctx)
@@ -93,7 +98,7 @@ func TestLegacySchemaGuardAndChatCountsPruning(t *testing.T) {
 	if err := db.RecordBroadcastDays(ctx, []string{"c1"}, "2026-12-16"); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.IncrementChatCounts(ctx, []ChatDelta{
+	if err := db.IncrementChatCounts(ctx, []model.ChatDelta{
 		{ChannelID: "c1", SenderChannelID: "u1", DateYMD: 20261201, Delta: 3},
 		{ChannelID: "c1", SenderChannelID: "u1", DateYMD: 20261216, Delta: 5},
 	}); err != nil {

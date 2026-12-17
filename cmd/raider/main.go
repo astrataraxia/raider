@@ -5,12 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/astrataraxia/raider/internal/config"
-	"github.com/astrataraxia/raider/internal/live"
-	"github.com/astrataraxia/raider/internal/platform"
-	"github.com/astrataraxia/raider/internal/recap"
-	"github.com/astrataraxia/raider/internal/store"
-	"github.com/astrataraxia/raider/internal/web"
 	"log/slog"
 	"net"
 	"net/http"
@@ -21,6 +15,12 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/astrataraxia/raider/internal/config"
+	"github.com/astrataraxia/raider/internal/handler"
+	"github.com/astrataraxia/raider/internal/model"
+	"github.com/astrataraxia/raider/internal/repository"
+	"github.com/astrataraxia/raider/internal/service"
 )
 
 const Version = "3.0.1"
@@ -53,18 +53,18 @@ func run(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	db, err := store.NewDB(cfg.Database.Path)
+	db, err := repository.NewDB(cfg.Database.Path)
 	if err != nil || db.Initialize(ctx) != nil {
 		slog.Error("failed to initialize database", "err", err)
 		return 1
 	}
 	defer db.Close()
-	snaps, reg, statusLog, hc := live.NewSnapshotStore(live.AllPlatforms), live.NewRegistry(), live.NewStatusLog(), &http.Client{Timeout: 30 * time.Second}
-	chzzkClient := platform.NewChzzkClient(hc, "", cfg.Chzzk, nil)
-	chzzkW := live.NewWorker(chzzkClient, snaps, cfg.Collection.Chzzk, reg, statusLog, nil)
-	soopW := live.NewWorker(platform.NewSoopClient(hc, "", cfg.Soop, nil), snaps, cfg.Collection.Soop, reg, statusLog, nil)
-	chatW := recap.NewChatWorker(cfg.Chat, db, snaps, hc, statusLog, nil)
-	srv, err := web.NewServer(web.Dependencies{
+	snaps, reg, statusLog, hc := service.NewSnapshotStore(model.AllPlatforms), service.NewRegistry(), service.NewStatusLog(), &http.Client{Timeout: 30 * time.Second}
+	chzzkClient := service.NewChzzkClient(hc, "", cfg.Chzzk, nil)
+	chzzkW := service.NewWorker(chzzkClient, snaps, cfg.Collection.Chzzk, reg, statusLog, nil)
+	soopW := service.NewWorker(service.NewSoopClient(hc, "", cfg.Soop, nil), snaps, cfg.Collection.Soop, reg, statusLog, nil)
+	chatW := service.NewChatWorker(cfg.Chat, db, snaps, hc, statusLog, nil)
+	srv, err := handler.NewServer(handler.Dependencies{
 		Config: cfg, DB: db, Snapshots: snaps, Registry: reg, StatusLog: statusLog,
 		ChatWorker: chatW, AuthClient: chzzkClient, StaticDir: cfg.StaticDir, StartedAt: time.Now().UTC(),
 	})

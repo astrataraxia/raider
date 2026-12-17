@@ -9,7 +9,7 @@ data_dir="$(mktemp -d)"
 
 cleanup() {
   docker rm -f "$name" >/dev/null 2>&1 || true
-  rm -f "/tmp/${name}.html" "/tmp/${name}.css"
+  rm -f "/tmp/${name}.html" "/tmp/${name}.css" "/tmp/${name}.cookies"
   rm -rf "$data_dir"
 }
 trap cleanup EXIT
@@ -43,8 +43,17 @@ for _ in {1..60}; do
 done
 
 curl --fail --silent "http://127.0.0.1:${port}/health/live" >/dev/null
-curl --fail --silent "http://127.0.0.1:${port}/" >"/tmp/${name}.html"
+curl --fail --silent --cookie-jar "/tmp/${name}.cookies" "http://127.0.0.1:${port}/" >"/tmp/${name}.html"
 grep --quiet 'Raider - Live Radar' "/tmp/${name}.html"
+csrf="$(sed -n 's/.*name="__RequestVerificationToken" value="\([^"]*\)".*/\1/p' "/tmp/${name}.html" | head -n 1)"
+test -n "$csrf"
+refresh_code="$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --cookie "/tmp/${name}.cookies" \
+  --form "__RequestVerificationToken=${csrf}" \
+  --header "Accept: text/html" \
+  --header "X-Requested-With: fetch" \
+  "http://127.0.0.1:${port}/?handler=Refresh")"
+test "$refresh_code" = "302"
 curl --fail --silent "http://127.0.0.1:${port}/css/site.css" >"/tmp/${name}.css"
 grep --quiet -- '--color-brand' "/tmp/${name}.css"
 

@@ -1,4 +1,4 @@
-package platform
+package service
 
 import (
 	"context"
@@ -11,12 +11,13 @@ import (
 	"time"
 
 	"github.com/astrataraxia/raider/internal/config"
-	"github.com/astrataraxia/raider/internal/live"
+	"github.com/astrataraxia/raider/internal/model"
+	"github.com/astrataraxia/raider/pkg/apperr"
 )
 
 func loadFixture(t *testing.T, dir, name string) []byte {
 	t.Helper()
-	path := filepath.Join("..", "..", "fixtures", dir, name)
+	path := filepath.Join("..", "..", "test", "fixtures", dir, name)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read fixture %s: %v", path, err)
@@ -64,8 +65,8 @@ func TestChzzkCollectFixtures(t *testing.T) {
 		defer srv.Close()
 
 		_, err := NewChzzkClient(srv.Client(), srv.URL, opts, nil).Collect(context.Background(), nil)
-		var ce *live.CollectionError
-		if !errors.As(err, &ce) || ce.Kind != live.ErrAuthentication {
+		var ce *apperr.CollectionError
+		if !errors.As(err, &ce) || ce.Kind != apperr.ErrAuthentication {
 			t.Fatalf("expected Authentication error, got %v", err)
 		}
 	})
@@ -76,8 +77,8 @@ func TestChzzkCollectFixtures(t *testing.T) {
 		defer srv.Close()
 
 		_, err := NewChzzkClient(srv.Client(), srv.URL, opts, nil).Collect(context.Background(), nil)
-		var ce *live.CollectionError
-		if !errors.As(err, &ce) || ce.Kind != live.ErrContract {
+		var ce *apperr.CollectionError
+		if !errors.As(err, &ce) || ce.Kind != apperr.ErrContract {
 			t.Fatalf("expected Contract error, got %v", err)
 		}
 	})
@@ -105,7 +106,7 @@ func TestChzzkCollectFixtures(t *testing.T) {
 		defer srv.Close()
 
 		var partialCalls int
-		streams, err := NewChzzkClient(srv.Client(), srv.URL, opts, nil).Collect(context.Background(), func([]live.Stream) { partialCalls++ })
+		streams, err := NewChzzkClient(srv.Client(), srv.URL, opts, nil).Collect(context.Background(), func([]model.Stream) { partialCalls++ })
 		if err != nil || partialCalls != 1 || len(streams) < 2 {
 			t.Fatalf("partialCalls=%d len=%d err=%v", partialCalls, len(streams), err)
 		}
@@ -113,8 +114,8 @@ func TestChzzkCollectFixtures(t *testing.T) {
 
 	t.Run("missing-config", func(t *testing.T) {
 		_, err := NewChzzkClient(nil, "", config.ChzzkOptions{}, nil).Collect(context.Background(), nil)
-		var ce *live.CollectionError
-		if !errors.As(err, &ce) || ce.Kind != live.ErrConfiguration {
+		var ce *apperr.CollectionError
+		if !errors.As(err, &ce) || ce.Kind != apperr.ErrConfiguration {
 			t.Fatalf("expected Configuration error, got %v", err)
 		}
 	})
@@ -152,8 +153,8 @@ func TestSoopCollectFixtures(t *testing.T) {
 		defer srv.Close()
 
 		_, err := NewSoopClient(srv.Client(), srv.URL, opts, nil).Collect(context.Background(), nil)
-		var ce *live.CollectionError
-		if !errors.As(err, &ce) || ce.Kind != live.ErrContract {
+		var ce *apperr.CollectionError
+		if !errors.As(err, &ce) || ce.Kind != apperr.ErrContract {
 			t.Fatalf("expected Contract error, got %v", err)
 		}
 	})
@@ -182,8 +183,8 @@ func TestSoopCollectFixtures(t *testing.T) {
 		c := NewSoopClient(srv.Client(), srv.URL, opts, nil)
 		c.retryDelay = time.Millisecond
 		_, err := c.Collect(context.Background(), nil)
-		var ce *live.CollectionError
-		if !errors.As(err, &ce) || ce.Kind != live.ErrAuthentication {
+		var ce *apperr.CollectionError
+		if !errors.As(err, &ce) || ce.Kind != apperr.ErrAuthentication {
 			t.Fatalf("expected Authentication error, got %v", err)
 		}
 	})
@@ -221,7 +222,7 @@ func TestSoopCollectFixtures(t *testing.T) {
 		defer srv.Close()
 
 		var partialCalls int
-		streams, err := NewSoopClient(srv.Client(), srv.URL, opts, nil).Collect(context.Background(), func([]live.Stream) { partialCalls++ })
+		streams, err := NewSoopClient(srv.Client(), srv.URL, opts, nil).Collect(context.Background(), func([]model.Stream) { partialCalls++ })
 		if err != nil || partialCalls != 1 || len(streams) < 2 {
 			t.Fatalf("partialCalls=%d len=%d err=%v", partialCalls, len(streams), err)
 		}

@@ -1,4 +1,4 @@
-package recap
+package service
 
 import (
 	"cmp"
@@ -7,10 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"github.com/astrataraxia/raider/internal/config"
-	"github.com/astrataraxia/raider/internal/live"
-	"github.com/astrataraxia/raider/internal/store"
-	"github.com/coder/websocket"
 	"log/slog"
 	"math"
 	"net/http"
@@ -19,28 +15,18 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/astrataraxia/raider/internal/config"
+	"github.com/astrataraxia/raider/internal/model"
+	"github.com/astrataraxia/raider/internal/repository"
+	"github.com/astrataraxia/raider/pkg/util"
+	"github.com/coder/websocket"
 )
 
 const (
 	cmdPing, cmdPong, cmdChat = 0, 10000, 93101
 	OAuthStateTTL             = 10 * time.Minute
 )
-
-var seoulLoc = time.FixedZone("KST", 9*60*60)
-
-func SeoulLocation() *time.Location { return seoulLoc }
-func DateKST(t time.Time) string    { return t.In(seoulLoc).Format("2006-01-02") }
-func DateYMD(t time.Time) int {
-	k := t.In(seoulLoc)
-	return k.Year()*10000 + int(k.Month())*100 + k.Day()
-}
-func ParseYMD(ymd int) (time.Time, bool) {
-	y, m, d := ymd/10000, (ymd/100)%100, ymd%100
-	if ymd < 10000101 || ymd > 99991231 || m < 1 || m > 12 || d < 1 || d > 31 {
-		return time.Time{}, false
-	}
-	return time.Date(y, time.Month(m), d, 0, 0, 0, 0, seoulLoc), true
-}
 
 type OAuthStateStore struct {
 	mu      sync.Mutex
@@ -54,6 +40,7 @@ func NewOAuthStateStore(now func() time.Time) *OAuthStateStore {
 	}
 	return &OAuthStateStore{entries: map[string]time.Time{}, now: now}
 }
+
 func (s *OAuthStateStore) Issue() (string, error) {
 	buf := make([]byte, 24)
 	if _, err := rand.Read(buf); err != nil {
@@ -70,6 +57,7 @@ func (s *OAuthStateStore) Issue() (string, error) {
 	s.entries[state] = now.Add(OAuthStateTTL)
 	return state, nil
 }
+
 func (s *OAuthStateStore) Consume(state string) bool {
 	if state == "" {
 		return false
@@ -81,49 +69,30 @@ func (s *OAuthStateStore) Consume(state string) bool {
 	return ok && !s.now().After(exp)
 }
 
-type RecapChannel struct {
-	ChannelID, Name string
-	Count           int64
-}
-type RecapMonth struct {
-	Month string
-	Count int64
-}
-type ViewerRecap struct {
-	HomeChannelID, HomeChannelName, HomeFirstSeen                        string
-	HomeShare, AttendanceRate                                            float64
-	TotalChats                                                           int64
-	ActiveChannels, ActiveDays, LongestStreak, CurrentStreak             int
-	HasAttendanceBadge, HasLoyaltyBadge, HasHopperBadge, HasVeteranBadge bool
-	Channels                                                             []RecapChannel
-	Months                                                               []RecapMonth
-	RecentHomeDays                                                       []bool
-}
-
-func BuildViewerRecap(viewerID string, viewerDays []store.ViewerDayCount, homeBroadcastDays []string, homeFirstSeen []store.SenderFirstSeen, names map[string]string) ViewerRecap {
+func BuildViewerRecap(viewerID string, viewerDays []model.ViewerDayCount, homeBroadcastDays []string, homeFirstSeen []model.SenderFirstSeen, names map[string]string) model.ViewerRecap {
 	if len(viewerDays) == 0 {
-		return ViewerRecap{}
+		return model.ViewerRecap{}
 	}
 	totals, months, dates := map[string]int64{}, map[string]int64{}, map[int]struct{}{}
 	var total int64
 	for _, r := range viewerDays {
 		totals[r.ChannelID] += r.Count
 		dates[r.DateYMD] = struct{}{}
-		if t, ok := ParseYMD(r.DateYMD); ok {
+		if t, ok := util.ParseYMD(r.DateYMD); ok {
 			months[t.Format("2006-01")] += r.Count
 		}
 		total += r.Count
 	}
-	channels := make([]RecapChannel, 0, len(totals))
+	channels := make([]model.RecapChannel, 0, len(totals))
 	for cid, cnt := range totals {
-		channels = append(channels, RecapChannel{cid, cmp.Or(names[cid], cid), cnt})
+		channels = append(channels, model.RecapChannel{ChannelID: cid, Name: cmp.Or(names[cid], cid), Count: cnt})
 	}
-	slices.SortFunc(channels, func(a, b RecapChannel) int {
+	slices.SortFunc(channels, func(a, b model.RecapChannel) int {
 		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.ChannelID, b.ChannelID))
 	})
 	home, chattedHome := channels[0], map[string]struct{}{}
 	for _, r := range viewerDays {
-		if t, ok := ParseYMD(r.DateYMD); r.ChannelID == home.ChannelID && ok {
+		if t, ok := util.ParseYMD(r.DateYMD); r.ChannelID == home.ChannelID && ok {
 			chattedHome[t.Format("2006-01-02")] = struct{}{}
 		}
 	}
@@ -152,33 +121,43 @@ func BuildViewerRecap(viewerID string, viewerDays []store.ViewerDayCount, homeBr
 		recent = append(recent, ok)
 	}
 	firstSeenStr := ""
-	if i := slices.IndexFunc(homeFirstSeen, func(fs store.SenderFirstSeen) bool { return fs.SenderChannelID == viewerID }); i >= 0 {
-		if t, ok := ParseYMD(homeFirstSeen[i].FirstSeenYMD); ok {
+	if i := slices.IndexFunc(homeFirstSeen, func(fs model.SenderFirstSeen) bool { return fs.SenderChannelID == viewerID }); i >= 0 {
+		if t, ok := util.ParseYMD(homeFirstSeen[i].FirstSeenYMD); ok {
 			firstSeenStr = t.Format("2006-01-02")
 		}
 	}
-	monthRows := make([]RecapMonth, 0, len(months))
+	monthRows := make([]model.RecapMonth, 0, len(months))
 	for m, cnt := range months {
-		monthRows = append(monthRows, RecapMonth{m, cnt})
+		monthRows = append(monthRows, model.RecapMonth{Month: m, Count: cnt})
 	}
-	slices.SortFunc(monthRows, func(a, b RecapMonth) int { return cmp.Compare(a.Month, b.Month) })
+	slices.SortFunc(monthRows, func(a, b model.RecapMonth) int { return cmp.Compare(a.Month, b.Month) })
 	veteran := false
 	if len(homeFirstSeen) > 0 {
 		ord := slices.Clone(homeFirstSeen)
-		slices.SortFunc(ord, func(a, b store.SenderFirstSeen) int {
+		slices.SortFunc(ord, func(a, b model.SenderFirstSeen) int {
 			return cmp.Or(cmp.Compare(a.FirstSeenYMD, b.FirstSeenYMD), cmp.Compare(a.SenderChannelID, b.SenderChannelID))
 		})
-		veteran = slices.ContainsFunc(ord[:max(1, int(math.Ceil(float64(len(ord))*0.1)))], func(fs store.SenderFirstSeen) bool { return fs.SenderChannelID == viewerID })
+		veteran = slices.ContainsFunc(ord[:max(1, int(math.Ceil(float64(len(ord))*0.1)))], func(fs model.SenderFirstSeen) bool { return fs.SenderChannelID == viewerID })
 	}
-	return ViewerRecap{
-		home.ChannelID, home.Name, firstSeenStr, homeShare, attendanceRate, total, len(totals), len(dates), longest, run,
-		attendanceRate >= 0.5 && len(orderedDays) > 0, homeShare >= 0.5, len(totals) >= 3, veteran, channels, monthRows, recent,
+	return model.ViewerRecap{
+		HomeChannelID:      home.ChannelID,
+		HomeChannelName:    home.Name,
+		HomeFirstSeen:      firstSeenStr,
+		HomeShare:          homeShare,
+		AttendanceRate:     attendanceRate,
+		TotalChats:         total,
+		ActiveChannels:     len(totals),
+		ActiveDays:         len(dates),
+		LongestStreak:      longest,
+		CurrentStreak:      run,
+		HasAttendanceBadge: attendanceRate >= 0.5 && len(orderedDays) > 0,
+		HasLoyaltyBadge:    homeShare >= 0.5,
+		HasHopperBadge:     len(totals) >= 3,
+		HasVeteranBadge:    veteran,
+		Channels:           channels,
+		Months:             monthRows,
+		RecentHomeDays:     recent,
 	}
-}
-
-type ChatSender struct {
-	SenderChannelID string
-	MessageTimeMs   int64
 }
 
 func ServerNumber(id string) int {
@@ -191,7 +170,8 @@ func ServerNumber(id string) int {
 	}
 	return (sum % 9) + 1
 }
-func ParseChatFrame(raw []byte) (int, []ChatSender, error) {
+
+func ParseChatFrame(raw []byte) (int, []model.ChatSender, error) {
 	if len(raw) == 0 {
 		return -1, nil, nil
 	}
@@ -213,7 +193,7 @@ func ParseChatFrame(raw []byte) (int, []ChatSender, error) {
 	} else if strings.HasPrefix(t, "{") {
 		items = []json.RawMessage{root.Bdy}
 	}
-	var senders []ChatSender
+	var senders []model.ChatSender
 	for _, rawItem := range items {
 		var it struct {
 			UID     string          `json:"uid"`
@@ -228,11 +208,12 @@ func ParseChatFrame(raw []byte) (int, []ChatSender, error) {
 			id = profileUserID(it.Profile)
 		}
 		if id != "" && !strings.EqualFold(id, "anonymous") {
-			senders = append(senders, ChatSender{id, *it.MsgTime})
+			senders = append(senders, model.ChatSender{SenderChannelID: id, MessageTimeMs: *it.MsgTime})
 		}
 	}
 	return root.Cmd, senders, nil
 }
+
 func profileUserID(raw json.RawMessage) string {
 	data := []byte(strings.TrimSpace(string(raw)))
 	if len(data) > 0 && data[0] == '"' {
@@ -252,12 +233,13 @@ type chatKey struct {
 	ch, sender string
 	ymd        int
 }
+
 type ChatWorker struct {
 	options                  config.ChatOptions
-	db                       *store.DB
-	snapshots                *live.SnapshotStore
+	db                       *repository.DB
+	snapshots                *SnapshotStore
 	hc                       *http.Client
-	statusLog                *live.StatusLog
+	statusLog                *StatusLog
 	now                      func() time.Time
 	mu                       sync.Mutex
 	pending                  map[chatKey]int64
@@ -266,7 +248,7 @@ type ChatWorker struct {
 	trackedSet, allowedSet   map[string]struct{}
 }
 
-func NewChatWorker(opts config.ChatOptions, db *store.DB, snaps *live.SnapshotStore, hc *http.Client, log *live.StatusLog, now func() time.Time) *ChatWorker {
+func NewChatWorker(opts config.ChatOptions, db *repository.DB, snaps *SnapshotStore, hc *http.Client, log *StatusLog, now func() time.Time) *ChatWorker {
 	if hc == nil {
 		hc = &http.Client{}
 	}
@@ -282,9 +264,11 @@ func NewChatWorker(opts config.ChatOptions, db *store.DB, snaps *live.SnapshotSt
 		pending: map[chatKey]int64{}, sockets: map[string]context.CancelFunc{}, trackedSet: map[string]struct{}{}, allowedSet: allowed,
 	}
 }
+
 func (w *ChatWorker) Enabled() bool          { return w.options.Enabled }
 func (w *ChatWorker) ActiveSocketCount() int { w.mu.Lock(); defer w.mu.Unlock(); return len(w.sockets) }
 func (w *ChatWorker) LastError() string      { w.mu.Lock(); defer w.mu.Unlock(); return w.lastError }
+
 func (w *ChatWorker) Run(ctx context.Context) {
 	if !w.options.Enabled {
 		return
@@ -308,30 +292,32 @@ func (w *ChatWorker) Run(ctx context.Context) {
 		}
 		liveChzzk := w.liveFavChzzk(ctx)
 		if len(liveChzzk) > 0 {
-			_ = w.db.RecordBroadcastDays(ctx, liveChzzk, DateKST(w.now()))
+			_ = w.db.RecordBroadcastDays(ctx, liveChzzk, util.DateKST(w.now()))
 		}
 		w.syncSockets(ctx, &wg, liveChzzk)
-		if !live.Sleep(ctx, 15*time.Second) {
+		if !util.Sleep(ctx, 15*time.Second) {
 			return
 		}
 		_ = w.flushPending(ctx)
 		w.pruneIfDue(ctx)
 	}
 }
+
 func (w *ChatWorker) pruneIfDue(ctx context.Context) {
 	if w.options.RetentionDays <= 0 {
 		return
 	}
-	today := DateKST(w.now())
+	today := util.DateKST(w.now())
 	w.mu.Lock()
 	already := w.lastPrunedKST == today
 	w.lastPrunedKST = today
 	w.mu.Unlock()
 	if !already {
-		cutoff := w.now().In(seoulLoc).AddDate(0, 0, -w.options.RetentionDays)
-		_ = w.db.PruneExpiredChat(ctx, DateYMD(cutoff), DateKST(cutoff))
+		cutoff := w.now().In(util.SeoulLocation()).AddDate(0, 0, -w.options.RetentionDays)
+		_ = w.db.PruneExpiredChat(ctx, util.DateYMD(cutoff), util.DateKST(cutoff))
 	}
 }
+
 func (w *ChatWorker) liveFavChzzk(ctx context.Context) []string {
 	favs, err := w.db.ListFavorites(ctx)
 	if err != nil {
@@ -339,13 +325,13 @@ func (w *ChatWorker) liveFavChzzk(ctx context.Context) []string {
 	}
 	favSet, seen := map[string]struct{}{}, map[string]struct{}{}
 	for _, f := range favs {
-		if f.Platform == live.PlatformChzzk {
+		if f.Platform == model.PlatformChzzk {
 			favSet[f.ChannelID] = struct{}{}
 		}
 	}
 	var out []string
 	for _, st := range w.snapshots.Current().Streams {
-		if _, ok := favSet[st.ChannelID]; st.Platform == live.PlatformChzzk && ok {
+		if _, ok := favSet[st.ChannelID]; st.Platform == model.PlatformChzzk && ok {
 			if _, dup := seen[st.ChannelID]; !dup {
 				seen[st.ChannelID] = struct{}{}
 				out = append(out, st.ChannelID)
@@ -354,6 +340,7 @@ func (w *ChatWorker) liveFavChzzk(ctx context.Context) []string {
 	}
 	return out
 }
+
 func (w *ChatWorker) syncSockets(parentCtx context.Context, wg *sync.WaitGroup, liveChannels []string) {
 	desired := make(map[string]struct{}, len(liveChannels))
 	for _, ch := range liveChannels {
@@ -377,6 +364,7 @@ func (w *ChatWorker) syncSockets(parentCtx context.Context, wg *sync.WaitGroup, 
 		wg.Go(func() { w.runSocketLoop(sockCtx, cid) })
 	}
 }
+
 func (w *ChatWorker) openChatAccess(ctx context.Context, channelID string) (string, string) {
 	get := func(u string, dst any) bool {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -404,11 +392,12 @@ func (w *ChatWorker) openChatAccess(ctx context.Context, channelID string) (stri
 	}
 	return chatCID, strings.TrimSpace(tok.Content.AccessToken)
 }
+
 func (w *ChatWorker) runSocketLoop(ctx context.Context, channelID string) {
 	for ctx.Err() == nil {
 		chatCID, token := w.openChatAccess(ctx, channelID)
 		if chatCID == "" || token == "" {
-			if !live.Sleep(ctx, 20*time.Second) {
+			if !util.Sleep(ctx, 20*time.Second) {
 				return
 			}
 			continue
@@ -422,11 +411,12 @@ func (w *ChatWorker) runSocketLoop(ctx context.Context, channelID string) {
 			}
 			slog.Debug("CHZZK chat socket disconnected", "channelId", channelID, "err", err)
 		}
-		if !live.Sleep(ctx, 5*time.Second) {
+		if !util.Sleep(ctx, 5*time.Second) {
 			return
 		}
 	}
 }
+
 func (w *ChatWorker) connectAndRead(ctx context.Context, channelID, chatCID, token string) error {
 	conn, _, err := websocket.Dial(ctx, fmt.Sprintf("wss://kr-ss%d.chat.naver.com/chat", ServerNumber(chatCID)), nil)
 	if err != nil {
@@ -456,8 +446,9 @@ func (w *ChatWorker) connectAndRead(ctx context.Context, channelID, chatCID, tok
 		}
 	}
 }
-func (w *ChatWorker) recordSenders(channelID string, senders []ChatSender) {
-	ymd := DateYMD(w.now())
+
+func (w *ChatWorker) recordSenders(channelID string, senders []model.ChatSender) {
+	ymd := util.DateYMD(w.now())
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, s := range senders {
@@ -468,6 +459,7 @@ func (w *ChatWorker) recordSenders(channelID string, senders []ChatSender) {
 		}
 	}
 }
+
 func (w *ChatWorker) flushPending(ctx context.Context) error {
 	w.mu.Lock()
 	if len(w.pending) == 0 {
@@ -477,9 +469,9 @@ func (w *ChatWorker) flushPending(ctx context.Context) error {
 	snap := w.pending
 	w.pending = map[chatKey]int64{}
 	w.mu.Unlock()
-	deltas := make([]store.ChatDelta, 0, len(snap))
+	deltas := make([]model.ChatDelta, 0, len(snap))
 	for k, delta := range snap {
-		deltas = append(deltas, store.ChatDelta{ChannelID: k.ch, SenderChannelID: k.sender, DateYMD: k.ymd, Delta: delta})
+		deltas = append(deltas, model.ChatDelta{ChannelID: k.ch, SenderChannelID: k.sender, DateYMD: k.ymd, Delta: delta})
 	}
 	if err := w.db.IncrementChatCounts(ctx, deltas); err != nil {
 		w.mu.Lock()
