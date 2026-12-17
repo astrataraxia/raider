@@ -1,5 +1,10 @@
 # Raider 릴리스 기록.
 
+## v3.0.2. 2026-12-17.
+
+- **새로고침(`multipart/form-data`) 및 수집 상태 반영 버그 수정**: `refresh.js`가 `FormData`로 전송하는 새로고침 요청을 `parseRequestForm`으로 정상 파싱해 CSRF 검증 실패(`400`)를 해결하고, `StartCollectOnce`로 수집 시작 직후 `isRefreshing` 상태를 즉시 반영하도록 수정했다.
+- **레이어드 패키지 구조 개편**: 기존 도메인 패키지를 Go 표준 레이어드 구조(`internal/{config,handler,service,repository,model}`, `pkg/{apperr,util}`, `configs/`, `test/fixtures/`)로 정리하고 `Dockerfile`·`.dockerignore`·`.gitignore`를 갱신했다.
+
 ## v3.0.1. 2026-12-16.
 
 - **프로덕션 Go 코드 다이어트 (-50.0%)**: 프로덕션 Go 코드를 5,318줄(26파일)에서 2,658줄(7파일)로 축소하고, C# 마이그레이션 잔재인 과분할 패키지(`live`+`collection`+`status`, `chzzk`+`soop`), 빈 스토어 래퍼(`FavoriteStore`/`ChatCountStore`/`FavoriteCatalog`), 1회성 ViewModel 구조체, `appsettings.json` 포인터 DTO 보일러플레이트를 정리했다.

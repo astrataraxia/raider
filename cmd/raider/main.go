@@ -23,7 +23,7 @@ import (
 	"github.com/astrataraxia/raider/internal/service"
 )
 
-const Version = "3.0.1"
+const Version = "3.0.2"
 
 func main() { os.Exit(run(os.Args[1:])) }
 func run(args []string) int {
