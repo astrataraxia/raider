@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/aes"
 	"crypto/cipher"
@@ -15,7 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
-	"maps"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/netip"
@@ -70,10 +71,12 @@ type Server struct {
 	mux         *http.ServeMux
 }
 
+var renderBufPool = sync.Pool{
+	New: func() any { return bytes.NewBuffer(make([]byte, 0, 16<<10)) },
+}
+
 func NewServer(deps Dependencies) (*Server, error) {
-	if deps.Now == nil {
-		deps.Now = func() time.Time { return time.Now().UTC() }
-	}
+	deps.Now = util.DefaultNow(deps.Now)
 	if deps.StartedAt.IsZero() {
 		deps.StartedAt = deps.Now()
 	}
@@ -111,7 +114,7 @@ func NewServer(deps Dependencies) (*Server, error) {
 	s.tmpl, s.mux = tmpl, http.NewServeMux()
 	for pat, h := range map[string]http.HandlerFunc{
 		"/": s.handleRoot, "GET /recap": s.handleRecap, "GET /status": s.handleStatus,
-		"GET /favicon.ico":        func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/favicon.svg", 302) },
+		"GET /favicon.ico":        func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/favicon.svg", http.StatusFound) },
 		"GET /health/live":        func(w http.ResponseWriter, r *http.Request) { s.writeHealth(w, r, false) },
 		"GET /health/ready":       func(w http.ResponseWriter, r *http.Request) { s.writeHealth(w, r, true) },
 		"GET /api/refresh/status": s.handleRefreshStatus, "GET /api/favorites": s.handleGetFavorites,
@@ -260,8 +263,20 @@ func (s *Server) assetURL(rel string) string {
 }
 
 func (s *Server) render(w http.ResponseWriter, name string, data any) {
+	buf := renderBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 256<<10 {
+			renderBufPool.Put(buf)
+		}
+	}()
+	if err := s.tmpl.ExecuteTemplate(buf, name, data); err != nil {
+		slog.Error("failed to render template", "template", name, "err", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = s.tmpl.ExecuteTemplate(w, name, data)
+	_, _ = buf.WriteTo(w)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -281,11 +296,11 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.Registry.TriggerCollectAll()
-		http.Redirect(w, r, buildIndexURL(r.FormValue("platform"), r.FormValue("tag"), r.FormValue("q"), strings.EqualFold(r.FormValue("fav"), "true"), r.FormValue("cat"), 0), 302)
+		http.Redirect(w, r, buildIndexURL(r.FormValue("platform"), r.FormValue("tag"), r.FormValue("q"), strings.EqualFold(r.FormValue("fav"), "true"), r.FormValue("cat"), 0), http.StatusFound)
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "Method Not Allowed", 405)
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	q := r.URL.Query()
@@ -302,21 +317,32 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	snap := s.Snapshots.Current()
 	favList, _ := s.DB.ListFavorites(r.Context())
 	favRefs := make([]model.FavoriteRef, 0, len(favList))
-	catSet, allowedFavs := map[string]struct{}{}, map[string]struct{}{}
+	catSet := make(map[string]struct{}, 8)
+	var allowedFavs map[model.ChannelKey]struct{}
+	if favOnly {
+		allowedFavs = make(map[model.ChannelKey]struct{}, len(favList))
+	}
 	for _, f := range favList {
 		favRefs = append(favRefs, model.FavoriteRef{Platform: f.Platform, ChannelID: f.ChannelID, Category: f.Category})
 		if f.Category != "" {
 			catSet[f.Category] = struct{}{}
 		}
 		if favOnly && (catParam == "" || strings.EqualFold(f.Category, catParam)) {
-			allowedFavs[string(f.Platform)+":"+f.ChannelID] = struct{}{}
+			allowedFavs[model.ChannelKey{Platform: f.Platform, ChannelID: f.ChannelID}] = struct{}{}
 		}
 	}
-	favCats := slices.Sorted(maps.Keys(catSet))
+	favCats := make([]string, 0, len(catSet))
+	for c := range catSet {
+		favCats = append(favCats, c)
+	}
+	slices.Sort(favCats)
 	featured := service.BuildFeaturedPicks(snap.Streams, favRefs, nil)
 	matched := snap.Search(selPlat, tagParam, queryParam)
 	if favOnly {
-		matched = slices.DeleteFunc(matched, func(st model.Stream) bool { _, ok := allowedFavs[string(st.Platform)+":"+st.ChannelID]; return !ok })
+		matched = slices.DeleteFunc(matched, func(st model.Stream) bool {
+			_, ok := allowedFavs[model.ChannelKey{Platform: st.Platform, ChannelID: st.ChannelID}]
+			return !ok
+		})
 	}
 	totalViewers := 0
 	for _, st := range matched {
@@ -334,7 +360,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 			"Alt": st.StreamerName + "의 방송 썸네일", "Priority": hero && i == 0, "Eager": hero && i < 8, "TopTags": st.Tags[:min(len(st.Tags), 3)],
 		}
 	}
-	allPop, ss := computePopularTags(snap.Streams, 30), s.syncState(snap)
+	allPop, ss := snap.PopularTags(30), s.syncState(snap)
 	s.render(w, "index.html", map[string]any{
 		"Header": map[string]any{
 			"CurrentPage": "live", "StreamCount": len(matched), "HasStreamCount": true, "ShowRefresh": true,
@@ -368,37 +394,45 @@ func (s *Server) handleRecap(w http.ResponseWriter, r *http.Request) {
 		s.render(w, "recap.html", vm)
 		return
 	}
-	names := map[string]string{}
+	names := make(map[string]string, 16)
 	favs, _ := s.DB.ListFavorites(r.Context())
 	for _, f := range favs {
 		if f.Platform == model.PlatformChzzk {
 			names[f.ChannelID] = f.StreamerName
 		}
 	}
-	for _, st := range s.Snapshots.Current().Streams {
-		if st.Platform == model.PlatformChzzk {
-			names[st.ChannelID] = st.StreamerName
+	snap := s.Snapshots.Current()
+	for _, d := range days {
+		if st, ok := snap.FindByChannel(model.PlatformChzzk, d.ChannelID); ok {
+			names[d.ChannelID] = st.StreamerName
 		}
 	}
-	homeID := service.BuildViewerRecap(sess.ChannelID, days, nil, nil, names).HomeChannelID
+	homeID := service.FindHomeChannelID(days)
 	bDays, _ := s.DB.QueryBroadcastDays(r.Context(), homeID)
-	firstSeen, _ := s.DB.QueryChannelFirstSeen(r.Context(), homeID)
-	full := service.BuildViewerRecap(sess.ChannelID, days, bDays, firstSeen, names)
+	rank, _ := s.DB.QueryChannelViewerFirstSeenRank(r.Context(), homeID, sess.ChannelID)
+	full := service.BuildViewerRecapWithRank(days, bDays, rank, names)
+	populateRecapViewModel(vm, full)
+	s.render(w, "recap.html", vm)
+}
+
+func populateRecapViewModel(vm map[string]any, full model.ViewerRecap) {
 	vm["Recap"], vm["CollectionStartedOn"] = full, full.HomeFirstSeen
 	if len(full.Channels) > 0 {
 		vm["HomeChannelCount"] = full.Channels[0].Count
 	}
-	var chRows, mBars []map[string]any
-	for _, ch := range full.Channels {
-		chRows = append(chRows, map[string]any{"Name": ch.Name, "Count": ch.Count, "SharePct": int(math.Round(float64(ch.Count) * 100 / float64(max(full.TotalChats, 1))))})
+	chRows := make([]map[string]any, len(full.Channels))
+	denom := float64(max(full.TotalChats, 1))
+	for i, ch := range full.Channels {
+		chRows[i] = map[string]any{"Name": ch.Name, "Count": ch.Count, "SharePct": int(math.Round(float64(ch.Count) * 100 / denom))}
 	}
 	bars := full.Months[max(0, len(full.Months)-6):]
 	maxCnt := int64(1)
 	for _, m := range bars {
 		maxCnt = max(maxCnt, m.Count)
 	}
-	for _, m := range bars {
-		mBars = append(mBars, map[string]any{"Month": m.Month, "Count": m.Count, "HeightPct": max(8, int(math.Round(float64(m.Count)*100/float64(maxCnt))))})
+	mBars := make([]map[string]any, len(bars))
+	for i, m := range bars {
+		mBars[i] = map[string]any{"Month": m.Month, "Count": m.Count, "HeightPct": max(8, int(math.Round(float64(m.Count)*100/float64(maxCnt))))}
 	}
 	vm["ChannelRows"], vm["MonthBars"] = chRows, mBars
 	if len(bars) >= 2 {
@@ -408,7 +442,6 @@ func (s *Server) handleRecap(w http.ResponseWriter, r *http.Request) {
 			vm["MonthDeltaText"] = fmt.Sprintf("지난달보다 %s건 줄었습니다.", formatInt64(-d))
 		}
 	}
-	s.render(w, "recap.html", vm)
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -513,7 +546,7 @@ func (s *Server) handleRefreshStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetFavorites(w http.ResponseWriter, r *http.Request) {
 	if views, err := s.DB.ListFavoriteViews(r.Context(), s.Snapshots.Current(), s.Now()); err != nil {
-		http.Error(w, "Service Unavailable", 503)
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 	} else {
 		writeJSON(w, 200, views)
 	}
@@ -534,11 +567,11 @@ func (s *Server) handlePutFavorite(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	streams := s.Snapshots.Current().Streams
-	if idx := slices.IndexFunc(streams, func(st model.Stream) bool { return st.Platform == plat && st.ChannelID == cid }); idx < 0 {
+	st, found := s.Snapshots.Current().FindByChannel(plat, cid)
+	if !found {
 		http.Error(w, "Not Found", 404)
-	} else if s.DB.UpsertFavorite(r.Context(), model.Favorite{Platform: plat, ChannelID: cid, StreamerName: streams[idx].StreamerName}) != nil {
-		http.Error(w, "Service Unavailable", 503)
+	} else if s.DB.UpsertFavorite(r.Context(), model.Favorite{Platform: plat, ChannelID: cid, StreamerName: st.StreamerName}) != nil {
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 	} else {
 		w.WriteHeader(204)
 	}
@@ -547,7 +580,7 @@ func (s *Server) handlePutFavorite(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteFavorite(w http.ResponseWriter, r *http.Request) {
 	if plat, cid, ok := s.parseFavCSRF(w, r); ok {
 		if s.DB.DeleteFavorite(r.Context(), plat, cid) != nil {
-			http.Error(w, "Service Unavailable", 503)
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		} else {
 			w.WriteHeader(204)
 		}
@@ -563,11 +596,11 @@ func (s *Server) handlePutFavoriteCategory(w http.ResponseWriter, r *http.Reques
 	var body struct{ Category string }
 	var maxErr *http.MaxBytesError
 	if err := json.NewDecoder(r.Body).Decode(&body); errors.As(err, &maxErr) {
-		http.Error(w, "Request Entity Too Large", 413)
+		http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
 	} else if err != nil || strings.TrimSpace(body.Category) == "" {
 		http.Error(w, "Bad Request", 400)
 	} else if s.DB.UpdateFavoriteCategory(r.Context(), plat, cid, body.Category) != nil {
-		http.Error(w, "Service Unavailable", 503)
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 	} else {
 		w.WriteHeader(204)
 	}
@@ -575,32 +608,34 @@ func (s *Server) handlePutFavoriteCategory(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleChzzkLogin(w http.ResponseWriter, r *http.Request) {
 	if _, signedIn := s.readSession(w, r); signedIn {
-		http.Redirect(w, r, "/recap", 302)
+		http.Redirect(w, r, "/recap", http.StatusFound)
 	} else if !s.Config.Chzzk.CanLogin() || s.AuthClient == nil {
-		http.Error(w, "Service Unavailable", 503)
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 	} else if state, err := s.oauthState.Issue(); err != nil {
 		http.Error(w, "Internal Server Error", 500)
 	} else if authURL, err := s.AuthClient.CreateAuthorizationURL(state); err != nil {
-		http.Error(w, "Service Unavailable", 503)
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 	} else {
 		setCookie(w, r, oauthStateCookieName, state, 600)
-		http.Redirect(w, r, authURL, 302)
+		http.Redirect(w, r, authURL, http.StatusFound)
 	}
 }
 
 func (s *Server) handleChzzkCallback(w http.ResponseWriter, r *http.Request) {
+	stateCookie, cookieErr := r.Cookie(oauthStateCookieName)
 	setCookie(w, r, oauthStateCookieName, "", -1)
 	code, state := strings.TrimSpace(r.URL.Query().Get("code")), strings.TrimSpace(r.URL.Query().Get("state"))
-	if code == "" || !s.oauthState.Consume(state) || s.AuthClient == nil {
-		http.Redirect(w, r, "/recap?login=failed", 302)
+	cookieMatches := cookieErr == nil && state != "" && subtle.ConstantTimeCompare([]byte(stateCookie.Value), []byte(state)) == 1
+	if code == "" || !cookieMatches || !s.oauthState.Consume(state) || s.AuthClient == nil {
+		http.Redirect(w, r, "/recap?login=failed", http.StatusFound)
 		return
 	}
 	if user, err := s.AuthClient.Exchange(r.Context(), code, state); err != nil || user == nil {
-		http.Redirect(w, r, "/recap?login=failed", 302)
+		http.Redirect(w, r, "/recap?login=failed", http.StatusFound)
 	} else {
 		_ = s.DB.RegisterTrackedViewer(r.Context(), user.ChannelID, s.Now())
 		s.setSession(w, r, user.ChannelID, user.ChannelName)
-		http.Redirect(w, r, "/recap", 302)
+		http.Redirect(w, r, "/recap", http.StatusFound)
 	}
 }
 
@@ -610,7 +645,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setCookie(w, r, recapCookieName, "", -1)
-	http.Redirect(w, r, "/", 302)
+	http.Redirect(w, r, "/", http.StatusFound)
 }
 
 type syncInfo struct {
@@ -649,36 +684,19 @@ func (s *Server) syncState(snap *model.Snapshot) syncInfo {
 	return info
 }
 
-func computePopularTags(streams []model.Stream, limit int) []string {
-	type pair struct {
-		count int
-		label string
-	}
-	byKey := map[string]*pair{}
-	for _, st := range streams {
-		for _, tag := range st.Tags {
-			if k := strings.ToUpper(tag); byKey[k] != nil {
-				byKey[k].count++
-			} else {
-				byKey[k] = &pair{1, tag}
-			}
-		}
-	}
-	items := slices.Collect(maps.Values(byKey))
-	slices.SortFunc(items, func(a, b *pair) int { return cmp.Or(cmp.Compare(b.count, a.count), cmp.Compare(a.label, b.label)) })
-	out := make([]string, min(len(items), limit))
-	for i := range out {
-		out[i] = items[i].label
-	}
-	return out
-}
-
 func buildIndexURL(platform, tag, q string, fav bool, cat string, page int) string {
-	vals := url.Values{}
-	for k, v := range map[string]string{"platform": platform, "tag": tag, "q": q, "cat": cat} {
-		if s := strings.TrimSpace(v); s != "" {
-			vals.Set(k, s)
-		}
+	vals := make(url.Values, 6)
+	if s := strings.TrimSpace(platform); s != "" {
+		vals.Set("platform", s)
+	}
+	if s := strings.TrimSpace(tag); s != "" {
+		vals.Set("tag", s)
+	}
+	if s := strings.TrimSpace(q); s != "" {
+		vals.Set("q", s)
+	}
+	if s := strings.TrimSpace(cat); s != "" {
+		vals.Set("cat", s)
 	}
 	if fav {
 		vals.Set("fav", "true")
@@ -693,16 +711,25 @@ func buildIndexURL(platform, tag, q string, fav bool, cat string, page int) stri
 }
 
 func formatInt64(n int64) string {
-	if n < 0 {
-		return "-" + formatInt64(-n)
-	}
 	s := strconv.FormatInt(n, 10)
+	neg := strings.HasPrefix(s, "-")
+	digits := s
+	if neg {
+		digits = s[1:]
+	}
+	if len(digits) <= 3 {
+		return s
+	}
 	var b strings.Builder
-	for i := range len(s) {
-		if i > 0 && (len(s)-i)%3 == 0 {
+	b.Grow(len(s) + (len(digits)-1)/3)
+	if neg {
+		b.WriteByte('-')
+	}
+	for i := range len(digits) {
+		if i > 0 && (len(digits)-i)%3 == 0 {
 			b.WriteByte(',')
 		}
-		b.WriteByte(s[i])
+		b.WriteByte(digits[i])
 	}
 	return b.String()
 }

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/astrataraxia/raider/internal/config"
@@ -19,6 +20,15 @@ import (
 	"github.com/astrataraxia/raider/pkg/apperr"
 	"github.com/astrataraxia/raider/pkg/util"
 )
+
+const (
+	maxJSONBodyBytes   = 16 << 20
+	maxDrainBodyBytes  = 64 << 10
+	maxChzzkPages      = 500
+	soopMaxConcurrency = 4
+)
+
+var chzzkThumbReplacer = strings.NewReplacer("{type}", "480", "{TYPE}", "480")
 
 func doJSON(ctx context.Context, hc *http.Client, method, rawURL string, body []byte, headers map[string]string, name string, dst any) error {
 	var r io.Reader
@@ -37,11 +47,14 @@ func doJSON(ctx context.Context, hc *http.Client, method, rawURL string, body []
 	if err != nil {
 		return apperr.ClassifyRequest(name, err, ctx)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBodyBytes))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return apperr.HTTP(name, resp.StatusCode)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxJSONBodyBytes)).Decode(dst); err != nil {
 		return apperr.New(apperr.ErrContract, name+" response contract was invalid.", err)
 	}
 	return nil
@@ -54,10 +67,7 @@ func clientDefaults(hc *http.Client, baseURL, fallback string, now func() time.T
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = fallback
 	}
-	if now == nil {
-		now = func() time.Time { return time.Now().UTC() }
-	}
-	return hc, strings.TrimRight(baseURL, "/"), now
+	return hc, strings.TrimRight(baseURL, "/"), util.DefaultNow(now)
 }
 
 type ChzzkClient struct {
@@ -74,14 +84,50 @@ func NewChzzkClient(hc *http.Client, baseURL string, opts config.ChzzkOptions, n
 
 func (c *ChzzkClient) Platform() model.Platform { return model.PlatformChzzk }
 
+type chzzkLiveItem struct {
+	LiveID                                                                      int64
+	LiveTitle, LiveThumbnailImageURL, LiveCategoryValue, ChannelID, ChannelName string
+	ConcurrentUserCount                                                         int
+	Tags                                                                        []string
+}
+
+func mapChzzkLives(items []chzzkLiveItem, at time.Time, dst *[]model.Stream) int {
+	excluded := 0
+	for _, item := range items {
+		chID := strings.TrimSpace(item.ChannelID)
+		if item.LiveID <= 0 || chID == "" {
+			excluded++
+			continue
+		}
+		tags := item.Tags
+		if cat := strings.TrimSpace(item.LiveCategoryValue); cat != "" {
+			tags = make([]string, len(item.Tags), len(item.Tags)+1)
+			copy(tags, item.Tags)
+			tags = append(tags, cat)
+		}
+		thumb := chzzkThumbReplacer.Replace(item.LiveThumbnailImageURL)
+		st, err := model.NewStream(
+			model.PlatformChzzk, strconv.FormatInt(item.LiveID, 10), chID, item.ChannelName,
+			item.LiveTitle, item.ConcurrentUserCount, thumb, "https://chzzk.naver.com/live/"+url.PathEscape(chID), tags, at,
+		)
+		if err != nil {
+			excluded++
+			continue
+		}
+		*dst = append(*dst, st)
+	}
+	return excluded
+}
+
 func (c *ChzzkClient) Collect(ctx context.Context, publishPartial PartialPublisher) ([]model.Stream, error) {
 	if !c.opts.IsConfigured() {
 		return nil, apperr.New(apperr.ErrConfiguration, "CHZZK ClientId and ClientSecret are required.", nil)
 	}
 	headers := map[string]string{"Client-Id": c.opts.ClientID, "Client-Secret": c.opts.ClientSecret}
 	var streams []model.Stream
-	excluded, next, first := 0, "", true
-	for {
+	seenCursors := make(map[string]struct{}, 16)
+	excluded, next := 0, ""
+	for page := range maxChzzkPages {
 		u := c.baseURL + "/open/v1/lives?size=20"
 		if next != "" {
 			u += "&next=" + url.QueryEscape(next)
@@ -89,12 +135,7 @@ func (c *ChzzkClient) Collect(ctx context.Context, publishPartial PartialPublish
 		var payload struct {
 			Code    int
 			Content *struct {
-				Data []struct {
-					LiveID                                                                      int64
-					LiveTitle, LiveThumbnailImageURL, LiveCategoryValue, ChannelID, ChannelName string
-					ConcurrentUserCount                                                         int
-					Tags                                                                        []string
-				}
+				Data []chzzkLiveItem
 				Page *struct{ Next string }
 			}
 		}
@@ -104,27 +145,19 @@ func (c *ChzzkClient) Collect(ctx context.Context, publishPartial PartialPublish
 		if payload.Code != 200 || payload.Content == nil || payload.Content.Data == nil || payload.Content.Page == nil {
 			return nil, apperr.New(apperr.ErrContract, "CHZZK response contract was invalid.", nil)
 		}
-		for _, item := range payload.Content.Data {
-			tags := append([]string(nil), item.Tags...)
-			if strings.TrimSpace(item.LiveCategoryValue) != "" {
-				tags = append(tags, item.LiveCategoryValue)
-			}
-			thumb := strings.NewReplacer("{type}", "480", "{TYPE}", "480").Replace(item.LiveThumbnailImageURL)
-			st, err := model.NewStream(model.PlatformChzzk, strconv.FormatInt(item.LiveID, 10), item.ChannelID, item.ChannelName, item.LiveTitle, item.ConcurrentUserCount, thumb, "https://chzzk.naver.com/live/"+item.ChannelID, tags, c.now())
-			if item.LiveID <= 0 || err != nil {
-				excluded++
-				continue
-			}
-			streams = append(streams, st)
-		}
+		excluded += mapChzzkLives(payload.Content.Data, c.now(), &streams)
 		next = strings.TrimSpace(payload.Content.Page.Next)
-		if first && publishPartial != nil && len(streams) > 0 && next != "" {
+		if page == 0 && publishPartial != nil && len(streams) > 0 && next != "" {
 			publishPartial(model.OrderAndDeduplicate(streams))
 		}
-		first = false
 		if next == "" {
 			break
 		}
+		if _, dup := seenCursors[next]; dup {
+			slog.Warn("CHZZK pagination cursor repeated; stopping early", "pages", page+1)
+			break
+		}
+		seenCursors[next] = struct{}{}
 	}
 	if excluded > 0 {
 		slog.Warn("Excluded invalid live streams", "platform", "Chzzk", "excludedCount", excluded)
@@ -212,22 +245,75 @@ func (c *SoopClient) Collect(ctx context.Context, publishPartial PartialPublishe
 		return nil, apperr.New(apperr.ErrContract, "SOOP response contract was invalid.", nil)
 	}
 	cats := c.getCategoryNames(ctx)
-	var streams []model.Stream
+	streams := make([]model.Stream, 0, min(totalCount, 6000))
 	excluded := mapSoopBroadcasts(firstBroads, cats, c.now(), &streams)
 	if publishPartial != nil && len(streams) > 0 && pageCount > 1 {
 		publishPartial(model.OrderAndDeduplicate(streams))
 	}
-	for p := 2; p <= pageCount; p++ {
-		_, broads, err := c.getPageWithRetry(ctx, p)
+	if pageCount > 1 {
+		pages, err := c.fetchRemainingPages(ctx, pageCount)
 		if err != nil {
 			return nil, err
 		}
-		excluded += mapSoopBroadcasts(broads, cats, c.now(), &streams)
+		at := c.now()
+		for _, broads := range pages {
+			excluded += mapSoopBroadcasts(broads, cats, at, &streams)
+		}
 	}
 	if excluded > 0 {
 		slog.Warn("Excluded invalid live streams", "platform", "Soop", "excludedCount", excluded)
 	}
 	return model.OrderAndDeduplicate(streams), nil
+}
+
+func (c *SoopClient) fetchRemainingPages(ctx context.Context, pageCount int) ([][]soopBroadcast, error) {
+	remaining := pageCount - 1
+	results := make([][]soopBroadcast, remaining)
+	if remaining == 1 {
+		_, broads, err := c.getPageWithRetry(ctx, 2)
+		if err != nil {
+			return nil, err
+		}
+		results[0] = broads
+		return results, nil
+	}
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan int, remaining)
+	for p := 2; p <= pageCount; p++ {
+		jobs <- p
+	}
+	close(jobs)
+
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	workers := min(soopMaxConcurrency, remaining)
+	for range workers {
+		wg.Go(func() {
+			for p := range jobs {
+				if fetchCtx.Err() != nil {
+					return
+				}
+				_, broads, err := c.getPageWithRetry(fetchCtx, p)
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+				results[p-2] = broads
+			}
+		})
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return results, nil
 }
 
 type soopBroadcast struct {
@@ -303,8 +389,9 @@ func mapSoopBroadcasts(broadcasts []soopBroadcast, cats map[string]string, at ti
 	excluded := 0
 	for _, b := range broadcasts {
 		broadNo, userID := strings.TrimSpace(b.BroadcastNumber), strings.TrimSpace(b.UserId)
-		viewers, err := strconv.Atoi(strings.TrimSpace(b.TotalViewCount))
-		if err != nil || userID == "" {
+		broadNum, bErr := strconv.ParseInt(broadNo, 10, 64)
+		viewers, vErr := strconv.Atoi(strings.TrimSpace(b.TotalViewCount))
+		if bErr != nil || broadNum <= 0 || vErr != nil || userID == "" {
 			excluded++
 			continue
 		}
@@ -316,7 +403,7 @@ func mapSoopBroadcasts(broadcasts []soopBroadcast, cats map[string]string, at ti
 		if strings.HasPrefix(thumb, "//") {
 			thumb = "https:" + thumb
 		}
-		if st, err := model.NewStream(model.PlatformSoop, broadNo, broadNo, b.UserNickname, b.Title, viewers, thumb, "https://play.sooplive.com/"+url.PathEscape(userID)+"/"+url.PathEscape(broadNo), tags, at); err == nil {
+		if st, err := model.NewStream(model.PlatformSoop, broadNo, userID, b.UserNickname, b.Title, viewers, thumb, "https://play.sooplive.com/"+url.PathEscape(userID)+"/"+url.PathEscape(broadNo), tags, at); err == nil {
 			*dst = append(*dst, st)
 		} else {
 			excluded++

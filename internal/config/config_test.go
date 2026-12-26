@@ -16,6 +16,7 @@ func TestParseDuration(t *testing.T) {
 		{"00:00:01", 1 * time.Second},
 		{"00:03:00", 3 * time.Minute},
 		{"1.02:03:04", 26*time.Hour + 3*time.Minute + 4*time.Second},
+		{"-1.02:03:04", -(26*time.Hour + 3*time.Minute + 4*time.Second)},
 		{"5m30s", 5*time.Minute + 30*time.Second},
 	}
 	for _, tc := range cases {
@@ -25,6 +26,11 @@ func TestParseDuration(t *testing.T) {
 		}
 		if got != tc.want {
 			t.Fatalf("ParseDuration(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "01:-02:03", "1.-2:00:00"} {
+		if _, err := ParseDuration(bad); err == nil {
+			t.Fatalf("ParseDuration(%q) succeeded, want error", bad)
 		}
 	}
 }
@@ -65,6 +71,10 @@ func TestApplyEnvAndMissingCreds(t *testing.T) {
 	}
 	if len(cfg.Chat.AllowedSenderIDs) != 2 {
 		t.Fatalf("AllowedSenderIDs = %v", cfg.Chat.AllowedSenderIDs)
+	}
+	applyEnv(&cfg, []string{"RAIDER__CHAT__RETENTIONDAYS=0"})
+	if cfg.Chat.RetentionDays != 0 {
+		t.Fatalf("RetentionDays after 0 override = %d, want 0", cfg.Chat.RetentionDays)
 	}
 }
 

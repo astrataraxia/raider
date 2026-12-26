@@ -136,7 +136,7 @@ func applyKV(cfg *Config, kv map[string]string) {
 	if n, err := strconv.Atoi(strings.TrimSpace(kv["APP_UID"])); err == nil && n >= 0 {
 		cfg.AppUID = n
 	}
-	if n, err := strconv.Atoi(strings.TrimSpace(kv["RAIDER__CHAT__RETENTIONDAYS"])); err == nil && n > 0 {
+	if n, err := strconv.Atoi(strings.TrimSpace(kv["RAIDER__CHAT__RETENTIONDAYS"])); err == nil && n >= 0 {
 		cfg.Chat.RetentionDays = n
 	}
 	if b, err := strconv.ParseBool(strings.TrimSpace(kv["RAIDER__CHAT__ENABLED"])); err == nil {
@@ -173,10 +173,17 @@ func ParseDuration(raw string) (time.Duration, error) {
 	if d, err := time.ParseDuration(s); err == nil {
 		return d, nil
 	}
+	sign := time.Duration(1)
+	if strings.HasPrefix(s, "-") {
+		sign = -1
+		s = strings.TrimPrefix(s, "-")
+	} else {
+		s = strings.TrimPrefix(s, "+")
+	}
 	days := 0
 	if head, tail, ok := strings.Cut(s, "."); ok && !strings.Contains(head, ":") {
 		d, err := strconv.Atoi(head)
-		if err != nil {
+		if err != nil || d < 0 {
 			return 0, fmt.Errorf("invalid timespan days: %w", err)
 		}
 		days, s = d, tail
@@ -188,8 +195,9 @@ func ParseDuration(raw string) (time.Duration, error) {
 	h, e1 := strconv.Atoi(p[0])
 	m, e2 := strconv.Atoi(p[1])
 	sec, e3 := strconv.ParseFloat(p[2], 64)
-	if e1 != nil || e2 != nil || e3 != nil {
+	if e1 != nil || e2 != nil || e3 != nil || h < 0 || m < 0 || sec < 0 {
 		return 0, fmt.Errorf("invalid duration %q", raw)
 	}
-	return time.Duration(days)*24*time.Hour + time.Duration(h)*time.Hour + time.Duration(m)*time.Minute + time.Duration(sec*float64(time.Second)), nil
+	total := time.Duration(days)*24*time.Hour + time.Duration(h)*time.Hour + time.Duration(m)*time.Minute + time.Duration(sec*float64(time.Second))
+	return sign * total, nil
 }

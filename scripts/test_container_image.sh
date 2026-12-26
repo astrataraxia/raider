@@ -6,15 +6,16 @@ image="${1:-raider:local}"
 port="${RAIDER_CONTAINER_TEST_PORT:-18085}"
 name="raider-image-test-$$"
 data_dir="$(mktemp -d)"
+chmod 755 "$data_dir"
 
 cleanup() {
   docker rm -f "$name" >/dev/null 2>&1 || true
   rm -f "/tmp/${name}.html" "/tmp/${name}.css" "/tmp/${name}.cookies"
-  rm -rf "$data_dir"
+  rm -rf "$data_dir" 2>/dev/null || true
 }
 trap cleanup EXIT
 
-docker run --rm --user root --volume "$data_dir:/data" --entrypoint /raider "$image" --init-data /data
+docker run --rm --user 0:0 --volume "$data_dir:/data" --entrypoint /raider "$image" --init-data /data
 
 user="$(docker image inspect "$image" --format '{{.Config.User}}')"
 if [[ -z "$user" || "$user" == "0" || "$user" == "root" ]]; then

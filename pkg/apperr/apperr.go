@@ -45,12 +45,20 @@ func New(kind ErrorKind, msg string, cause error) *CollectionError {
 }
 
 func HTTP(platform string, code int) *CollectionError {
-	kind := map[int]ErrorKind{401: ErrAuthentication, 403: ErrForbidden, 408: ErrTimeout, 429: ErrRateLimited}[code]
-	if kind == "" {
+	var kind ErrorKind
+	switch {
+	case code == 401:
+		kind = ErrAuthentication
+	case code == 403:
+		kind = ErrForbidden
+	case code == 408:
+		kind = ErrTimeout
+	case code == 429:
+		kind = ErrRateLimited
+	case code >= 500:
+		kind = ErrServer
+	default:
 		kind = ErrContract
-		if code >= 500 {
-			kind = ErrServer
-		}
 	}
 	return New(kind, fmt.Sprintf("%s request failed with HTTP %d.", platform, code), nil)
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
@@ -644,5 +645,63 @@ func TestFrontendRefreshAndFormContracts(t *testing.T) {
 	favResp.Body.Close()
 	if favResp.StatusCode != http.StatusNoContent {
 		t.Fatalf("PUT favorite using data-antiforgery-token = %d, want 204", favResp.StatusCode)
+	}
+}
+
+func TestFormatInt64MinInt(t *testing.T) {
+	if got := formatInt64(math.MinInt64); got != "-9,223,372,036,854,775,808" {
+		t.Fatalf("formatInt64(MinInt64) = %q", got)
+	}
+	if got := formatInt64(-1234567); got != "-1,234,567" {
+		t.Fatalf("formatInt64(-1234567) = %q", got)
+	}
+}
+
+func TestOAuthCallbackCSRF(t *testing.T) {
+	oauthStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/v1/token":
+			_, _ = w.Write([]byte(`{"accessToken":"tok"}`))
+		case "/open/v1/users/me":
+			_, _ = w.Write([]byte(`{"channelId":"viewer1","channelName":"ViewerOne"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer oauthStub.Close()
+
+	cfg := config.Default()
+	cfg.Chzzk = config.ChzzkOptions{ClientID: "cid", ClientSecret: "sec", RedirectURI: "http://localhost/auth/chzzk/callback"}
+	srv, ts := newTestServer(t, cfg)
+	srv.AuthClient = service.NewChzzkClient(oauthStub.Client(), oauthStub.URL, cfg.Chzzk, nil)
+
+	state, err := srv.oauthState.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+
+	// Missing cookie must be rejected without consuming state.
+	resNoCookie, err := client.Get(ts.URL + "/auth/chzzk/callback?code=abc&state=" + state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resNoCookie.Body.Close()
+	if resNoCookie.StatusCode != http.StatusFound || resNoCookie.Header.Get("Location") != "/recap?login=failed" {
+		t.Fatalf("callback without cookie = %d %q", resNoCookie.StatusCode, resNoCookie.Header.Get("Location"))
+	}
+
+	// Matching cookie must succeed.
+	reqOK, _ := http.NewRequest(http.MethodGet, ts.URL+"/auth/chzzk/callback?code=abc&state="+state, nil)
+	reqOK.AddCookie(&http.Cookie{Name: oauthStateCookieName, Value: state})
+	resOK, err := client.Do(reqOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resOK.Body.Close()
+	if resOK.StatusCode != http.StatusFound || resOK.Header.Get("Location") != "/recap" {
+		t.Fatalf("callback with matching cookie = %d %q", resOK.StatusCode, resOK.Header.Get("Location"))
 	}
 }

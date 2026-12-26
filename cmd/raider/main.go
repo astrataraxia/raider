@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -23,24 +24,34 @@ import (
 	"github.com/astrataraxia/raider/internal/service"
 )
 
-const Version = "3.0.2"
+const Version = "3.0.3"
 
 func main() { os.Exit(run(os.Args[1:])) }
+
+func dispatchSubcommand(args []string) (int, bool) {
+	if len(args) == 0 {
+		return 0, false
+	}
+	arg := ""
+	if len(args) > 1 {
+		arg = args[1]
+	}
+	switch args[0] {
+	case "--healthcheck":
+		return runHealthcheck(arg), true
+	case "--init-data":
+		if strings.TrimSpace(arg) == "" {
+			arg = "/data"
+		}
+		return runInitData(arg), true
+	default:
+		return 0, false
+	}
+}
+
 func run(args []string) int {
-	if len(args) > 0 {
-		arg := ""
-		if len(args) > 1 {
-			arg = args[1]
-		}
-		if args[0] == "--healthcheck" {
-			return runHealthcheck(arg)
-		}
-		if args[0] == "--init-data" {
-			if strings.TrimSpace(arg) == "" {
-				arg = "/data"
-			}
-			return runInitData(arg)
-		}
+	if code, handled := dispatchSubcommand(args); handled {
+		return code
 	}
 	settingsDir := ""
 	if _, err := os.Stat("appsettings.json"); err == nil {
@@ -54,12 +65,20 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	db, err := repository.NewDB(cfg.Database.Path)
-	if err != nil || db.Initialize(ctx) != nil {
-		slog.Error("failed to initialize database", "err", err)
+	if err != nil {
+		slog.Error("failed to open database", "err", err)
 		return 1
 	}
 	defer db.Close()
-	snaps, reg, statusLog, hc := service.NewSnapshotStore(model.AllPlatforms), service.NewRegistry(), service.NewStatusLog(), &http.Client{Timeout: 30 * time.Second}
+	if err := db.Initialize(ctx); err != nil {
+		slog.Error("failed to initialize database", "err", err)
+		return 1
+	}
+	snaps := service.NewSnapshotStore(model.AllPlatforms)
+	reg := service.NewRegistry()
+	reg.SetContext(ctx)
+	statusLog := service.NewStatusLog()
+	hc := &http.Client{Timeout: 30 * time.Second}
 	chzzkClient := service.NewChzzkClient(hc, "", cfg.Chzzk, nil)
 	chzzkW := service.NewWorker(chzzkClient, snaps, cfg.Collection.Chzzk, reg, statusLog, nil)
 	soopW := service.NewWorker(service.NewSoopClient(hc, "", cfg.Soop, nil), snaps, cfg.Collection.Soop, reg, statusLog, nil)
@@ -72,11 +91,15 @@ func run(args []string) int {
 		slog.Error("failed to create web server", "err", err)
 		return 1
 	}
+	httpServer := &http.Server{Addr: ":" + cfg.HTTPPort, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	return serve(ctx, stop, httpServer, reg, chzzkW.Run, soopW.Run, chatW.Run)
+}
+
+func serve(ctx context.Context, stop context.CancelFunc, httpServer *http.Server, reg *service.Registry, runners ...func(context.Context)) int {
 	var wg sync.WaitGroup
-	for _, fn := range []func(context.Context){chzzkW.Run, soopW.Run, chatW.Run} {
+	for _, fn := range runners {
 		wg.Go(func() { fn(ctx) })
 	}
-	httpServer := &http.Server{Addr: ":" + cfg.HTTPPort, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -84,15 +107,19 @@ func run(args []string) int {
 		_ = httpServer.Shutdown(shutCtx)
 	}()
 	slog.Info("Raider Go server listening", "version", Version, "addr", httpServer.Addr)
-	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err := httpServer.ListenAndServe()
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("http server error", "err", err)
 		stop()
 		wg.Wait()
+		reg.Wait()
 		return 1
 	}
 	wg.Wait()
+	reg.Wait()
 	return 0
 }
+
 func runHealthcheck(target string) int {
 	if strings.TrimSpace(target) == "" {
 		cfg, _ := config.Load("")
@@ -106,13 +133,17 @@ func runHealthcheck(target string) int {
 	if err != nil {
 		return 1
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	var p struct{ Status string }
-	if resp.StatusCode == 200 && json.NewDecoder(resp.Body).Decode(&p) == nil && (strings.EqualFold(p.Status, "Healthy") || strings.EqualFold(p.Status, "Degraded")) {
+	if resp.StatusCode == 200 && json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&p) == nil && (strings.EqualFold(p.Status, "Healthy") || strings.EqualFold(p.Status, "Degraded")) {
 		return 0
 	}
 	return 1
 }
+
 func runInitData(dir string) int {
 	cfg, _ := config.Load("")
 	dpDir := filepath.Join(dir, "dp-keys")

@@ -91,6 +91,9 @@ export function startRefresh(onReplaced) {
         return;
       }
 
+      if (reportedCollectionResults.size >= 100) {
+        reportedCollectionResults.clear();
+      }
       reportedCollectionResults.add(resultKey);
       const message = `[Raider 수집] ${platform.platform}: ${platform.result === "Success" ? "성공" : "실패"} (${formatDuration(platform.durationMs)}).`;
       if (platform.result === "Success") {

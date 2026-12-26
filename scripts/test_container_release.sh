@@ -19,7 +19,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-docker run --rm --user root --volume "$data_dir:/data" --entrypoint /raider "$image" --init-data /data
+docker run --rm --user 0:0 --volume "$data_dir:/data" --entrypoint /raider "$image" --init-data /data
 
 start_container() {
   docker run --detach --rm \

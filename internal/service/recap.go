@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -26,7 +27,10 @@ import (
 const (
 	cmdPing, cmdPong, cmdChat = 0, 10000, 93101
 	OAuthStateTTL             = 10 * time.Minute
+	maxOAuthStates            = 4096
 )
+
+var pongPayload = []byte(`{"cmd":10000,"ver":"2"}`)
 
 type OAuthStateStore struct {
 	mu      sync.Mutex
@@ -35,10 +39,30 @@ type OAuthStateStore struct {
 }
 
 func NewOAuthStateStore(now func() time.Time) *OAuthStateStore {
-	if now == nil {
-		now = func() time.Time { return time.Now().UTC() }
+	return &OAuthStateStore{entries: map[string]time.Time{}, now: util.DefaultNow(now)}
+}
+
+func (s *OAuthStateStore) evictLocked(now time.Time) {
+	if len(s.entries) >= maxOAuthStates/2 {
+		for k, exp := range s.entries {
+			if now.After(exp) {
+				delete(s.entries, k)
+			}
+		}
 	}
-	return &OAuthStateStore{entries: map[string]time.Time{}, now: now}
+	if len(s.entries) < maxOAuthStates {
+		return
+	}
+	var oldestKey string
+	var oldestExp time.Time
+	for k, exp := range s.entries {
+		if oldestKey == "" || exp.Before(oldestExp) {
+			oldestKey, oldestExp = k, exp
+		}
+	}
+	if oldestKey != "" {
+		delete(s.entries, oldestKey)
+	}
 }
 
 func (s *OAuthStateStore) Issue() (string, error) {
@@ -49,11 +73,7 @@ func (s *OAuthStateStore) Issue() (string, error) {
 	state, now := base64.RawURLEncoding.EncodeToString(buf), s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for k, exp := range s.entries {
-		if now.After(exp) {
-			delete(s.entries, k)
-		}
-	}
+	s.evictLocked(now)
 	s.entries[state] = now.Add(OAuthStateTTL)
 	return state, nil
 }
@@ -69,17 +89,122 @@ func (s *OAuthStateStore) Consume(state string) bool {
 	return ok && !s.now().After(exp)
 }
 
+func FindHomeChannelID(viewerDays []model.ViewerDayCount) string {
+	if len(viewerDays) == 0 {
+		return ""
+	}
+	totals := make(map[string]int64, 16)
+	for _, r := range viewerDays {
+		totals[r.ChannelID] += r.Count
+	}
+	bestID, bestCnt := "", int64(-1)
+	for cid, cnt := range totals {
+		if cnt > bestCnt || (cnt == bestCnt && (bestID == "" || cid < bestID)) {
+			bestID, bestCnt = cid, cnt
+		}
+	}
+	return bestID
+}
+
+func computeFirstSeenRank(viewerID string, homeFirstSeen []model.SenderFirstSeen) model.ViewerFirstSeenRank {
+	rank := model.ViewerFirstSeenRank{TotalSenders: len(homeFirstSeen)}
+	for _, fs := range homeFirstSeen {
+		if fs.SenderChannelID == viewerID {
+			if !rank.Found || fs.FirstSeenYMD < rank.FirstSeenYMD {
+				rank.FirstSeenYMD = fs.FirstSeenYMD
+				rank.Found = true
+			}
+		}
+	}
+	if !rank.Found {
+		return rank
+	}
+	for _, fs := range homeFirstSeen {
+		if fs.FirstSeenYMD < rank.FirstSeenYMD || (fs.FirstSeenYMD == rank.FirstSeenYMD && fs.SenderChannelID < viewerID) {
+			rank.EarlierCount++
+		}
+	}
+	return rank
+}
+
+func parseDateKSTToYMD(s string) (int, bool) {
+	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
+		return 0, false
+	}
+	d := func(i int) (int, bool) {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		return int(c - '0'), true
+	}
+	var vals [8]int
+	for idx, pos := range [8]int{0, 1, 2, 3, 5, 6, 8, 9} {
+		v, ok := d(pos)
+		if !ok {
+			return 0, false
+		}
+		vals[idx] = v
+	}
+	y := vals[0]*1000 + vals[1]*100 + vals[2]*10 + vals[3]
+	m := vals[4]*10 + vals[5]
+	day := vals[6]*10 + vals[7]
+	return y*10000 + m*100 + day, true
+}
+
 func BuildViewerRecap(viewerID string, viewerDays []model.ViewerDayCount, homeBroadcastDays []string, homeFirstSeen []model.SenderFirstSeen, names map[string]string) model.ViewerRecap {
+	return BuildViewerRecapWithRank(viewerDays, homeBroadcastDays, computeFirstSeenRank(viewerID, homeFirstSeen), names)
+}
+
+func computeHomeStreaks(orderedDays []string, chattedHome map[int]struct{}) (attended, longest, current int, recent []bool) {
+	for _, d := range orderedDays {
+		if ymd, ok := parseDateKSTToYMD(d); ok {
+			if _, hit := chattedHome[ymd]; hit {
+				attended++
+				current++
+				longest = max(longest, current)
+				continue
+			}
+		}
+		current = 0
+	}
+	recent = make([]bool, 0, min(len(orderedDays), 7))
+	for _, d := range orderedDays[max(0, len(orderedDays)-7):] {
+		ymd, ok := parseDateKSTToYMD(d)
+		_, hit := chattedHome[ymd]
+		recent = append(recent, ok && hit)
+	}
+	return attended, longest, current, recent
+}
+
+func buildMonthRows(months map[int]int64) []model.RecapMonth {
+	keys := make([]int, 0, len(months))
+	for ym := range months {
+		keys = append(keys, ym)
+	}
+	slices.Sort(keys)
+	rows := make([]model.RecapMonth, len(keys))
+	for i, ym := range keys {
+		rows[i] = model.RecapMonth{Month: fmt.Sprintf("%04d-%02d", ym/100, ym%100), Count: months[ym]}
+	}
+	return rows
+}
+
+func BuildViewerRecapWithRank(viewerDays []model.ViewerDayCount, homeBroadcastDays []string, rank model.ViewerFirstSeenRank, names map[string]string) model.ViewerRecap {
 	if len(viewerDays) == 0 {
 		return model.ViewerRecap{}
 	}
-	totals, months, dates := map[string]int64{}, map[string]int64{}, map[int]struct{}{}
+	totals := make(map[string]int64, 16)
+	months := make(map[int]int64, 12)
+	dates := make(map[int]struct{}, len(viewerDays))
+	validDates := make(map[int]struct{}, len(viewerDays))
 	var total int64
 	for _, r := range viewerDays {
 		totals[r.ChannelID] += r.Count
 		dates[r.DateYMD] = struct{}{}
-		if t, ok := util.ParseYMD(r.DateYMD); ok {
-			months[t.Format("2006-01")] += r.Count
+		if _, ok := util.ParseYMD(r.DateYMD); ok {
+			validDates[r.DateYMD] = struct{}{}
+			months[r.DateYMD/100] += r.Count
 		}
 		total += r.Count
 	}
@@ -90,24 +215,19 @@ func BuildViewerRecap(viewerID string, viewerDays []model.ViewerDayCount, homeBr
 	slices.SortFunc(channels, func(a, b model.RecapChannel) int {
 		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.ChannelID, b.ChannelID))
 	})
-	home, chattedHome := channels[0], map[string]struct{}{}
+	home := channels[0]
+	chattedHome := make(map[int]struct{}, len(validDates))
 	for _, r := range viewerDays {
-		if t, ok := util.ParseYMD(r.DateYMD); r.ChannelID == home.ChannelID && ok {
-			chattedHome[t.Format("2006-01-02")] = struct{}{}
+		if _, ok := validDates[r.DateYMD]; ok && r.ChannelID == home.ChannelID {
+			chattedHome[r.DateYMD] = struct{}{}
 		}
 	}
-	orderedDays := slices.Clone(homeBroadcastDays)
-	slices.Sort(orderedDays)
-	attended, longest, run := 0, 0, 0
-	for _, d := range orderedDays {
-		if _, ok := chattedHome[d]; ok {
-			attended++
-			run++
-			longest = max(longest, run)
-		} else {
-			run = 0
-		}
+	orderedDays := homeBroadcastDays
+	if !slices.IsSorted(orderedDays) {
+		orderedDays = slices.Clone(homeBroadcastDays)
+		slices.Sort(orderedDays)
 	}
+	attended, longest, run, recent := computeHomeStreaks(orderedDays, chattedHome)
 	var homeShare, attendanceRate float64
 	if total > 0 {
 		homeShare = float64(home.Count) / float64(total)
@@ -115,48 +235,20 @@ func BuildViewerRecap(viewerID string, viewerDays []model.ViewerDayCount, homeBr
 	if len(orderedDays) > 0 {
 		attendanceRate = float64(attended) / float64(len(orderedDays))
 	}
-	recent := make([]bool, 0, min(len(orderedDays), 7))
-	for _, d := range orderedDays[max(0, len(orderedDays)-7):] {
-		_, ok := chattedHome[d]
-		recent = append(recent, ok)
-	}
 	firstSeenStr := ""
-	if i := slices.IndexFunc(homeFirstSeen, func(fs model.SenderFirstSeen) bool { return fs.SenderChannelID == viewerID }); i >= 0 {
-		if t, ok := util.ParseYMD(homeFirstSeen[i].FirstSeenYMD); ok {
+	if rank.Found {
+		if t, ok := util.ParseYMD(rank.FirstSeenYMD); ok {
 			firstSeenStr = t.Format("2006-01-02")
 		}
 	}
-	monthRows := make([]model.RecapMonth, 0, len(months))
-	for m, cnt := range months {
-		monthRows = append(monthRows, model.RecapMonth{Month: m, Count: cnt})
-	}
-	slices.SortFunc(monthRows, func(a, b model.RecapMonth) int { return cmp.Compare(a.Month, b.Month) })
-	veteran := false
-	if len(homeFirstSeen) > 0 {
-		ord := slices.Clone(homeFirstSeen)
-		slices.SortFunc(ord, func(a, b model.SenderFirstSeen) int {
-			return cmp.Or(cmp.Compare(a.FirstSeenYMD, b.FirstSeenYMD), cmp.Compare(a.SenderChannelID, b.SenderChannelID))
-		})
-		veteran = slices.ContainsFunc(ord[:max(1, int(math.Ceil(float64(len(ord))*0.1)))], func(fs model.SenderFirstSeen) bool { return fs.SenderChannelID == viewerID })
-	}
+	veteran := rank.Found && rank.TotalSenders > 0 && rank.EarlierCount < max(1, int(math.Ceil(float64(rank.TotalSenders)*0.1)))
 	return model.ViewerRecap{
-		HomeChannelID:      home.ChannelID,
-		HomeChannelName:    home.Name,
-		HomeFirstSeen:      firstSeenStr,
-		HomeShare:          homeShare,
-		AttendanceRate:     attendanceRate,
-		TotalChats:         total,
-		ActiveChannels:     len(totals),
-		ActiveDays:         len(dates),
-		LongestStreak:      longest,
-		CurrentStreak:      run,
-		HasAttendanceBadge: attendanceRate >= 0.5 && len(orderedDays) > 0,
-		HasLoyaltyBadge:    homeShare >= 0.5,
-		HasHopperBadge:     len(totals) >= 3,
-		HasVeteranBadge:    veteran,
-		Channels:           channels,
-		Months:             monthRows,
-		RecentHomeDays:     recent,
+		HomeChannelID: home.ChannelID, HomeChannelName: home.Name, HomeFirstSeen: firstSeenStr,
+		HomeShare: homeShare, AttendanceRate: attendanceRate, TotalChats: total,
+		ActiveChannels: len(totals), ActiveDays: len(dates), LongestStreak: longest, CurrentStreak: run,
+		HasAttendanceBadge: attendanceRate >= 0.5 && len(orderedDays) > 0, HasLoyaltyBadge: homeShare >= 0.5,
+		HasHopperBadge: len(totals) >= 3, HasVeteranBadge: veteran,
+		Channels: channels, Months: buildMonthRows(months), RecentHomeDays: recent,
 	}
 }
 
@@ -185,15 +277,22 @@ func ParseChatFrame(raw []byte) (int, []model.ChatSender, error) {
 		}
 		return root.Cmd, nil, nil
 	}
+	trimmed := bytes.TrimSpace(root.Bdy)
+	if len(trimmed) == 0 {
+		return root.Cmd, nil, nil
+	}
 	var items []json.RawMessage
-	if t := strings.TrimSpace(string(root.Bdy)); strings.HasPrefix(t, "[") {
-		if err := json.Unmarshal(root.Bdy, &items); err != nil {
+	switch trimmed[0] {
+	case '[':
+		if err := json.Unmarshal(trimmed, &items); err != nil {
 			return root.Cmd, nil, err
 		}
-	} else if strings.HasPrefix(t, "{") {
-		items = []json.RawMessage{root.Bdy}
+	case '{':
+		items = []json.RawMessage{trimmed}
+	default:
+		return root.Cmd, nil, nil
 	}
-	var senders []model.ChatSender
+	senders := make([]model.ChatSender, 0, len(items))
 	for _, rawItem := range items {
 		var it struct {
 			UID     string          `json:"uid"`
@@ -215,8 +314,11 @@ func ParseChatFrame(raw []byte) (int, []model.ChatSender, error) {
 }
 
 func profileUserID(raw json.RawMessage) string {
-	data := []byte(strings.TrimSpace(string(raw)))
-	if len(data) > 0 && data[0] == '"' {
+	data := bytes.TrimSpace(raw)
+	if len(data) == 0 {
+		return ""
+	}
+	if data[0] == '"' {
 		var s string
 		if json.Unmarshal(data, &s) == nil {
 			data = []byte(s)
@@ -246,22 +348,22 @@ type ChatWorker struct {
 	sockets                  map[string]context.CancelFunc
 	lastPrunedKST, lastError string
 	trackedSet, allowedSet   map[string]struct{}
+	recordedDateKST          string
+	recordedBroadcastChs     map[string]struct{}
 }
 
 func NewChatWorker(opts config.ChatOptions, db *repository.DB, snaps *SnapshotStore, hc *http.Client, log *StatusLog, now func() time.Time) *ChatWorker {
 	if hc == nil {
 		hc = &http.Client{}
 	}
-	if now == nil {
-		now = func() time.Time { return time.Now().UTC() }
-	}
 	allowed := make(map[string]struct{}, len(opts.AllowedSenderIDs))
 	for _, id := range opts.AllowedSenderIDs {
 		allowed[id] = struct{}{}
 	}
 	return &ChatWorker{
-		options: opts, db: db, snapshots: snaps, hc: hc, statusLog: log, now: now,
-		pending: map[chatKey]int64{}, sockets: map[string]context.CancelFunc{}, trackedSet: map[string]struct{}{}, allowedSet: allowed,
+		options: opts, db: db, snapshots: snaps, hc: hc, statusLog: log, now: util.DefaultNow(now),
+		pending: map[chatKey]int64{}, sockets: map[string]context.CancelFunc{},
+		trackedSet: map[string]struct{}{}, allowedSet: allowed, recordedBroadcastChs: map[string]struct{}{},
 	}
 }
 
@@ -282,7 +384,9 @@ func (w *ChatWorker) Run(ctx context.Context) {
 		}
 		w.mu.Unlock()
 		wg.Wait()
-		_ = w.flushPending(context.Background())
+		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = w.flushPending(flushCtx)
 	}()
 	for {
 		if tracked, err := w.db.ListTrackedViewers(ctx); err == nil {
@@ -290,16 +394,42 @@ func (w *ChatWorker) Run(ctx context.Context) {
 			w.trackedSet = tracked
 			w.mu.Unlock()
 		}
-		liveChzzk := w.liveFavChzzk(ctx)
-		if len(liveChzzk) > 0 {
-			_ = w.db.RecordBroadcastDays(ctx, liveChzzk, util.DateKST(w.now()))
+		if liveChzzk, err := w.liveFavChzzk(ctx); err == nil {
+			w.recordNewBroadcastDays(ctx, liveChzzk)
+			w.syncSockets(ctx, &wg, liveChzzk)
+		} else {
+			slog.Warn("CHZZK chat worker skipped socket sync due to favorites query error", "err", err)
 		}
-		w.syncSockets(ctx, &wg, liveChzzk)
 		if !util.Sleep(ctx, 15*time.Second) {
 			return
 		}
 		_ = w.flushPending(ctx)
 		w.pruneIfDue(ctx)
+	}
+}
+
+func (w *ChatWorker) recordNewBroadcastDays(ctx context.Context, liveChzzk []string) {
+	if len(liveChzzk) == 0 {
+		return
+	}
+	today := util.DateKST(w.now())
+	if w.recordedDateKST != today {
+		w.recordedDateKST = today
+		clear(w.recordedBroadcastChs)
+	}
+	var unrecorded []string
+	for _, cid := range liveChzzk {
+		if _, done := w.recordedBroadcastChs[cid]; !done {
+			unrecorded = append(unrecorded, cid)
+		}
+	}
+	if len(unrecorded) == 0 {
+		return
+	}
+	if err := w.db.RecordBroadcastDays(ctx, unrecorded, today); err == nil {
+		for _, cid := range unrecorded {
+			w.recordedBroadcastChs[cid] = struct{}{}
+		}
 	}
 }
 
@@ -310,35 +440,34 @@ func (w *ChatWorker) pruneIfDue(ctx context.Context) {
 	today := util.DateKST(w.now())
 	w.mu.Lock()
 	already := w.lastPrunedKST == today
-	w.lastPrunedKST = today
 	w.mu.Unlock()
-	if !already {
-		cutoff := w.now().In(util.SeoulLocation()).AddDate(0, 0, -w.options.RetentionDays)
-		_ = w.db.PruneExpiredChat(ctx, util.DateYMD(cutoff), util.DateKST(cutoff))
+	if already {
+		return
+	}
+	cutoff := w.now().In(util.SeoulLocation()).AddDate(0, 0, -w.options.RetentionDays)
+	if err := w.db.PruneExpiredChat(ctx, util.DateYMD(cutoff), util.DateKST(cutoff)); err == nil {
+		w.mu.Lock()
+		w.lastPrunedKST = today
+		w.mu.Unlock()
 	}
 }
 
-func (w *ChatWorker) liveFavChzzk(ctx context.Context) []string {
+func (w *ChatWorker) liveFavChzzk(ctx context.Context) ([]string, error) {
 	favs, err := w.db.ListFavorites(ctx)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	favSet, seen := map[string]struct{}{}, map[string]struct{}{}
-	for _, f := range favs {
-		if f.Platform == model.PlatformChzzk {
-			favSet[f.ChannelID] = struct{}{}
-		}
-	}
+	snap := w.snapshots.Current()
 	var out []string
-	for _, st := range w.snapshots.Current().Streams {
-		if _, ok := favSet[st.ChannelID]; st.Platform == model.PlatformChzzk && ok {
-			if _, dup := seen[st.ChannelID]; !dup {
-				seen[st.ChannelID] = struct{}{}
-				out = append(out, st.ChannelID)
-			}
+	for _, f := range favs {
+		if f.Platform != model.PlatformChzzk {
+			continue
+		}
+		if _, live := snap.FindByChannel(model.PlatformChzzk, f.ChannelID); live {
+			out = append(out, f.ChannelID)
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (w *ChatWorker) syncSockets(parentCtx context.Context, wg *sync.WaitGroup, liveChannels []string) {
@@ -366,28 +495,17 @@ func (w *ChatWorker) syncSockets(parentCtx context.Context, wg *sync.WaitGroup, 
 }
 
 func (w *ChatWorker) openChatAccess(ctx context.Context, channelID string) (string, string) {
-	get := func(u string, dst any) bool {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			return false
-		}
-		req.Header.Set("User-Agent", "Raider/0.1")
-		resp, err := w.hc.Do(req)
-		if err != nil {
-			return false
-		}
-		defer resp.Body.Close()
-		return resp.StatusCode >= 200 && resp.StatusCode < 300 && json.NewDecoder(resp.Body).Decode(dst) == nil
-	}
 	var st struct {
 		Content *struct{ Status, ChatChannelID string }
 	}
-	if !get("https://api.chzzk.naver.com/polling/v2/channels/"+url.PathEscape(channelID)+"/live-status", &st) || st.Content == nil || !strings.EqualFold(st.Content.Status, "OPEN") {
+	statusURL := "https://api.chzzk.naver.com/polling/v2/channels/" + url.PathEscape(channelID) + "/live-status"
+	if doJSON(ctx, w.hc, http.MethodGet, statusURL, nil, nil, "CHZZK", &st) != nil || st.Content == nil || !strings.EqualFold(st.Content.Status, "OPEN") {
 		return "", ""
 	}
 	chatCID := strings.TrimSpace(st.Content.ChatChannelID)
 	var tok struct{ Content *struct{ AccessToken string } }
-	if chatCID == "" || !get("https://comm-api.game.naver.com/nng_main/v1/chats/access-token?channelId="+url.QueryEscape(chatCID)+"&chatType=STREAMING", &tok) || tok.Content == nil {
+	tokenURL := "https://comm-api.game.naver.com/nng_main/v1/chats/access-token?channelId=" + url.QueryEscape(chatCID) + "&chatType=STREAMING"
+	if chatCID == "" || doJSON(ctx, w.hc, http.MethodGet, tokenURL, nil, nil, "CHZZK", &tok) != nil || tok.Content == nil {
 		return "", ""
 	}
 	return chatCID, strings.TrimSpace(tok.Content.AccessToken)
@@ -427,7 +545,6 @@ func (w *ChatWorker) connectAndRead(ctx context.Context, channelID, chatCID, tok
 	if err := conn.Write(ctx, websocket.MessageText, payload); err != nil {
 		return err
 	}
-	pong, _ := json.Marshal(map[string]any{"cmd": cmdPong, "ver": "2"})
 	for {
 		_, data, err := conn.Read(ctx)
 		if err != nil {
@@ -438,7 +555,7 @@ func (w *ChatWorker) connectAndRead(ctx context.Context, channelID, chatCID, tok
 			continue
 		}
 		if cmd == cmdPing {
-			if err := conn.Write(ctx, websocket.MessageText, pong); err != nil {
+			if err := conn.Write(ctx, websocket.MessageText, pongPayload); err != nil {
 				return err
 			}
 		} else if cmd == cmdChat && len(senders) > 0 {
@@ -448,9 +565,12 @@ func (w *ChatWorker) connectAndRead(ctx context.Context, channelID, chatCID, tok
 }
 
 func (w *ChatWorker) recordSenders(channelID string, senders []model.ChatSender) {
-	ymd := util.DateYMD(w.now())
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if len(w.allowedSet) == 0 && len(w.trackedSet) == 0 {
+		return
+	}
+	ymd := util.DateYMD(w.now())
 	for _, s := range senders {
 		_, ok1 := w.allowedSet[s.SenderChannelID]
 		_, ok2 := w.trackedSet[s.SenderChannelID]

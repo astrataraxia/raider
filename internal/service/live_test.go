@@ -76,6 +76,9 @@ func TestSnapshotStorePartialAndFailurePreservesSettled(t *testing.T) {
 	if cur.Platforms[model.PlatformChzzk].IsPartial {
 		t.Fatal("expected partial cleared on failure")
 	}
+	if !cur.ObservedAt.Equal(t2) {
+		t.Fatalf("expected failure to preserve ObservedAt=%v, got %v", t2, cur.ObservedAt)
+	}
 	if len(cur.Streams) != 1 || cur.Streams[0].BroadcastID != "b1" {
 		t.Fatalf("expected streams restored to completeStreams, got %+v", cur.Streams)
 	}

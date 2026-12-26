@@ -119,3 +119,43 @@ func TestLegacySchemaGuardAndChatCountsPruning(t *testing.T) {
 		t.Fatalf("unexpected broadcast days after prune: %v (%v)", days, err)
 	}
 }
+
+func TestViewerFirstSeenRank(t *testing.T) {
+	ctx := context.Background()
+	db, err := NewDB(filepath.Join(t.TempDir(), "rank.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	empty, err := db.QueryChannelViewerFirstSeenRank(ctx, "c1", "u1")
+	if err != nil || empty.Found || empty.TotalSenders != 0 {
+		t.Fatalf("empty rank = %+v, err=%v", empty, err)
+	}
+
+	if err := db.IncrementChatCounts(ctx, []model.ChatDelta{
+		{ChannelID: "c1", SenderChannelID: "u_b", DateYMD: 20261210, Delta: 1},
+		{ChannelID: "c1", SenderChannelID: "u_a", DateYMD: 20261210, Delta: 2},
+		{ChannelID: "c1", SenderChannelID: "u_c", DateYMD: 20261212, Delta: 3},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Repeat flush exercises the in-memory ID cache.
+	if err := db.IncrementChatCounts(ctx, []model.ChatDelta{
+		{ChannelID: "c1", SenderChannelID: "u_b", DateYMD: 20261215, Delta: 4},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rankB, err := db.QueryChannelViewerFirstSeenRank(ctx, "c1", "u_b")
+	if err != nil || !rankB.Found || rankB.FirstSeenYMD != 20261210 || rankB.TotalSenders != 3 || rankB.EarlierCount != 1 {
+		t.Fatalf("unexpected rank for u_b: %+v, err=%v", rankB, err)
+	}
+	rankMissing, err := db.QueryChannelViewerFirstSeenRank(ctx, "c1", "unknown")
+	if err != nil || rankMissing.Found || rankMissing.TotalSenders != 3 {
+		t.Fatalf("unexpected rank for missing sender: %+v, err=%v", rankMissing, err)
+	}
+}

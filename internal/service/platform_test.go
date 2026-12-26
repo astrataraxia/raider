@@ -136,8 +136,11 @@ func TestSoopCollectFixtures(t *testing.T) {
 		defer srv.Close()
 
 		streams, err := NewSoopClient(srv.Client(), srv.URL, opts, nil).Collect(context.Background(), nil)
-		if err != nil || len(streams) == 0 {
+		if err != nil || len(streams) != 1 {
 			t.Fatalf("Collect() = %d, %v", len(streams), err)
+		}
+		if streams[0].BroadcastID != "2001" || streams[0].ChannelID != "fixture-user-1" {
+			t.Fatalf("SOOP IDs = broadcast:%q channel:%q, want 2001 / fixture-user-1", streams[0].BroadcastID, streams[0].ChannelID)
 		}
 	})
 
@@ -227,4 +230,38 @@ func TestSoopCollectFixtures(t *testing.T) {
 			t.Fatalf("partialCalls=%d len=%d err=%v", partialCalls, len(streams), err)
 		}
 	})
+}
+
+func TestChzzkCursorCycleGuard(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_, _ = w.Write([]byte(`{"code":200,"content":{"data":[{"liveId":1,"liveTitle":"T","channelId":"c1","channelName":"N","concurrentUserCount":10}],"page":{"next":"loop-cursor"}}}`))
+	}))
+	defer srv.Close()
+
+	streams, err := NewChzzkClient(srv.Client(), srv.URL, config.ChzzkOptions{ClientID: "id", ClientSecret: "sec"}, nil).Collect(context.Background(), nil)
+	if err != nil || len(streams) != 1 {
+		t.Fatalf("Collect() = %d, %v", len(streams), err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected cursor loop to stop after 2 pages, got %d calls", calls)
+	}
+}
+
+func TestSoopConcurrentPages(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/broad/category/list" {
+			_, _ = w.Write([]byte(`{"broad_category":[]}`))
+			return
+		}
+		p := r.URL.Query().Get("page_no")
+		_, _ = w.Write([]byte(`{"total_cnt":240,"page_no":"` + p + `","broad":[{"broad_no":"` + p + `01","user_id":"user` + p + `","user_nick":"Nick` + p + `","broad_title":"Title` + p + `","total_view_cnt":"1` + p + `"}]}`))
+	}))
+	defer srv.Close()
+
+	streams, err := NewSoopClient(srv.Client(), srv.URL, config.SoopOptions{ClientID: "cid"}, nil).Collect(context.Background(), nil)
+	if err != nil || len(streams) != 4 {
+		t.Fatalf("Collect() = %d, %v", len(streams), err)
+	}
 }

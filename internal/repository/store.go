@@ -10,13 +10,16 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/astrataraxia/raider/internal/model"
 	_ "modernc.org/sqlite"
 )
 
-const schemaSQL = `
+const (
+	maxCachedIDs = 8192
+	schemaSQL    = `
 PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;
 CREATE TABLE IF NOT EXISTS Favorites (Platform TEXT NOT NULL, channel_id TEXT NOT NULL, streamer_name TEXT NOT NULL, category TEXT NOT NULL DEFAULT '기본', created_at_utc TEXT NOT NULL, updated_at_utc TEXT NOT NULL, PRIMARY KEY (Platform, channel_id));
 CREATE TABLE IF NOT EXISTS chat_channels (id INTEGER PRIMARY KEY, channel_id TEXT NOT NULL UNIQUE);
@@ -26,10 +29,14 @@ CREATE INDEX IF NOT EXISTS idx_chat_day_counts_sender ON chat_day_counts (sender
 CREATE TABLE IF NOT EXISTS broadcast_days (channel_id TEXT NOT NULL, date_kst TEXT NOT NULL, PRIMARY KEY (channel_id, date_kst));
 CREATE TABLE IF NOT EXISTS tracked_viewers (sender_channel_id TEXT NOT NULL PRIMARY KEY, tracked_at_utc TEXT NOT NULL);
 `
+)
 
 type DB struct {
-	path string
-	sql  *sql.DB
+	path       string
+	sql        *sql.DB
+	idCacheMu  sync.RWMutex
+	channelIDs map[string]int64
+	senderIDs  map[string]int64
 }
 
 func NewDB(path string) (*DB, error) {
@@ -50,7 +57,12 @@ func NewDB(path string) (*DB, error) {
 		_ = conn.Close()
 		return nil, err
 	}
-	return &DB{path, conn}, nil
+	return &DB{
+		path:       path,
+		sql:        conn,
+		channelIDs: make(map[string]int64, 64),
+		senderIDs:  make(map[string]int64, 256),
+	}, nil
 }
 
 func (d *DB) Path() string { return d.path }
@@ -103,7 +115,10 @@ func queryRows[T any](ctx context.Context, db *DB, scan func(*sql.Rows) (T, bool
 }
 
 func validKey(p model.Platform, cid string) bool {
-	return (p == model.PlatformChzzk || p == model.PlatformSoop) && strings.TrimSpace(cid) != ""
+	if !p.Valid() {
+		return false
+	}
+	return len(strings.TrimSpace(cid)) > 0
 }
 
 func (d *DB) ListFavorites(ctx context.Context) ([]model.Favorite, error) {
@@ -154,31 +169,31 @@ func (d *DB) UpdateFavoriteCategory(ctx context.Context, p model.Platform, cid, 
 	return err
 }
 
+func favoriteStatusRank(status string) int {
+	switch status {
+	case "live":
+		return 0
+	case "offline":
+		return 1
+	default:
+		return 2
+	}
+}
+
 func (d *DB) ListFavoriteViews(ctx context.Context, snap *model.Snapshot, now time.Time) ([]model.FavoriteView, error) {
 	favs, err := d.ListFavorites(ctx)
 	if err != nil {
 		return nil, err
 	}
-	type key struct {
-		p  model.Platform
-		id string
-	}
-	streams := map[key]model.Stream{}
-	for _, st := range snap.Platforms {
-		src := st.Streams
-		if st.IsPartial {
-			src = st.SettledStreams
-		}
-		for _, s := range src {
-			if k := (key{s.Platform, s.ChannelID}); streams[k].ChannelID == "" {
-				streams[k] = s
-			}
-		}
-	}
+	streams := snap.SettledByChannel()
 	views := make([]model.FavoriteView, 0, len(favs))
 	for _, f := range favs {
-		st, s := snap.Platforms[f.Platform], streams[key{f.Platform, f.ChannelID}]
-		isLive, status := s.ChannelID != "", "live"
+		var st model.PlatformState
+		if snap != nil {
+			st = snap.Platforms[f.Platform]
+		}
+		s, isLive := streams[model.ChannelKey{Platform: f.Platform, ChannelID: f.ChannelID}]
+		status := "live"
 		if !st.IsPartial && (st.Error != nil || st.LastSuccessAt == nil || now.Sub(*st.LastSuccessAt) > model.StaleAfter) {
 			status = "delayed"
 		} else if !isLive {
@@ -206,9 +221,13 @@ func (d *DB) ListFavoriteViews(ctx context.Context, snap *model.Snapshot, now ti
 			Category:     f.Category,
 		})
 	}
-	rank := map[string]int{"live": 0, "offline": 1, "delayed": 2}
 	slices.SortFunc(views, func(a, b model.FavoriteView) int {
-		return cmp.Or(cmp.Compare(rank[a.Status], rank[b.Status]), cmp.Compare(strings.ToLower(a.StreamerName), strings.ToLower(b.StreamerName)), cmp.Compare(a.Platform, b.Platform), cmp.Compare(a.ChannelID, b.ChannelID))
+		return cmp.Or(
+			cmp.Compare(favoriteStatusRank(a.Status), favoriteStatusRank(b.Status)),
+			cmp.Compare(strings.ToLower(a.StreamerName), strings.ToLower(b.StreamerName)),
+			cmp.Compare(a.Platform, b.Platform),
+			cmp.Compare(a.ChannelID, b.ChannelID),
+		)
 	})
 	return views, nil
 }
@@ -235,8 +254,13 @@ func (d *DB) RecordBroadcastDays(ctx context.Context, channelIDs []string, dateK
 		return nil
 	}
 	return d.withTx(ctx, func(tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO broadcast_days (channel_id, date_kst) VALUES (?, ?);`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
 		for _, cid := range channelIDs {
-			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO broadcast_days (channel_id, date_kst) VALUES (?, ?);`, cid, dateKST); err != nil {
+			if _, err := stmt.ExecContext(ctx, cid, dateKST); err != nil {
 				return err
 			}
 		}
@@ -244,44 +268,108 @@ func (d *DB) RecordBroadcastDays(ctx context.Context, channelIDs []string, dateK
 	})
 }
 
-func upsertID(ctx context.Context, tx *sql.Tx, cache map[string]int64, table, col, val string) (int64, error) {
-	if id, ok := cache[val]; ok {
+type idLookup struct {
+	table, col string
+	ins, sel   *sql.Stmt
+	staged     map[string]int64
+}
+
+func (l *idLookup) close() {
+	if l.ins != nil {
+		_ = l.ins.Close()
+	}
+	if l.sel != nil {
+		_ = l.sel.Close()
+	}
+}
+
+func (l *idLookup) resolve(ctx context.Context, tx *sql.Tx, shared map[string]int64, mu *sync.RWMutex, val string) (int64, error) {
+	if id, ok := l.staged[val]; ok {
 		return id, nil
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO "+table+" ("+col+") VALUES (?);", val); err != nil {
+	mu.RLock()
+	id, ok := shared[val]
+	mu.RUnlock()
+	if ok {
+		return id, nil
+	}
+	if l.ins == nil {
+		var err error
+		if l.ins, err = tx.PrepareContext(ctx, "INSERT OR IGNORE INTO "+l.table+" ("+l.col+") VALUES (?);"); err != nil {
+			return 0, err
+		}
+		if l.sel, err = tx.PrepareContext(ctx, "SELECT id FROM "+l.table+" WHERE "+l.col+" = ?;"); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := l.ins.ExecContext(ctx, val); err != nil {
 		return 0, err
 	}
-	var id int64
-	err := tx.QueryRowContext(ctx, "SELECT id FROM "+table+" WHERE "+col+" = ?;", val).Scan(&id)
-	cache[val] = id
-	return id, err
+	if err := l.sel.QueryRowContext(ctx, val).Scan(&id); err != nil {
+		return 0, err
+	}
+	if l.staged == nil {
+		l.staged = make(map[string]int64, 8)
+	}
+	l.staged[val] = id
+	return id, nil
+}
+
+func mergeIDCache(dst, staged map[string]int64) {
+	if len(staged) == 0 || len(dst) >= maxCachedIDs {
+		return
+	}
+	for k, v := range staged {
+		if len(dst) >= maxCachedIDs {
+			break
+		}
+		dst[k] = v
+	}
 }
 
 func (d *DB) IncrementChatCounts(ctx context.Context, deltas []model.ChatDelta) error {
 	if len(deltas) == 0 {
 		return nil
 	}
-	return d.withTx(ctx, func(tx *sql.Tx) error {
-		channels, senders := map[string]int64{}, map[string]int64{}
+	chLookup := idLookup{table: "chat_channels", col: "channel_id"}
+	snLookup := idLookup{table: "chat_senders", col: "sender_channel_id"}
+	err := d.withTx(ctx, func(tx *sql.Tx) error {
+		defer chLookup.close()
+		defer snLookup.close()
+		insCount, err := tx.PrepareContext(ctx, `INSERT INTO chat_day_counts (channel_id, sender_id, date_ymd, count) VALUES (?, ?, ?, ?)
+			ON CONFLICT (channel_id, sender_id, date_ymd) DO UPDATE SET count = chat_day_counts.count + excluded.count;`)
+		if err != nil {
+			return err
+		}
+		defer insCount.Close()
 		for _, item := range deltas {
 			if item.Delta <= 0 {
 				continue
 			}
-			cid, err := upsertID(ctx, tx, channels, "chat_channels", "channel_id", item.ChannelID)
+			cid, err := chLookup.resolve(ctx, tx, d.channelIDs, &d.idCacheMu, item.ChannelID)
 			if err != nil {
 				return err
 			}
-			sid, err := upsertID(ctx, tx, senders, "chat_senders", "sender_channel_id", item.SenderChannelID)
+			sid, err := snLookup.resolve(ctx, tx, d.senderIDs, &d.idCacheMu, item.SenderChannelID)
 			if err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO chat_day_counts (channel_id, sender_id, date_ymd, count) VALUES (?, ?, ?, ?)
-				ON CONFLICT (channel_id, sender_id, date_ymd) DO UPDATE SET count = chat_day_counts.count + excluded.count;`, cid, sid, item.DateYMD, item.Delta); err != nil {
+			if _, err := insCount.ExecContext(ctx, cid, sid, item.DateYMD, item.Delta); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if len(chLookup.staged) > 0 || len(snLookup.staged) > 0 {
+		d.idCacheMu.Lock()
+		mergeIDCache(d.channelIDs, chLookup.staged)
+		mergeIDCache(d.senderIDs, snLookup.staged)
+		d.idCacheMu.Unlock()
+	}
+	return nil
 }
 
 func (d *DB) QueryViewerCounts(ctx context.Context, senderID string) ([]model.ViewerDayCount, error) {
@@ -296,11 +384,31 @@ func (d *DB) QueryBroadcastDays(ctx context.Context, channelID string) ([]string
 		`SELECT date_kst FROM broadcast_days WHERE channel_id = ? ORDER BY date_kst ASC;`, channelID)
 }
 
-func (d *DB) QueryChannelFirstSeen(ctx context.Context, channelID string) ([]model.SenderFirstSeen, error) {
-	return queryRows(ctx, d, func(r *sql.Rows) (model.SenderFirstSeen, bool, error) {
-		var v model.SenderFirstSeen
-		return v, true, r.Scan(&v.SenderChannelID, &v.FirstSeenYMD)
-	}, `SELECT s.sender_channel_id, fs.first_seen FROM (SELECT d.sender_id, MIN(d.date_ymd) AS first_seen FROM chat_day_counts d WHERE d.channel_id = (SELECT id FROM chat_channels WHERE channel_id = ?) GROUP BY d.sender_id) fs JOIN chat_senders s ON s.id = fs.sender_id ORDER BY fs.first_seen ASC, s.sender_channel_id ASC;`, channelID)
+func (d *DB) QueryChannelViewerFirstSeenRank(ctx context.Context, channelID, senderID string) (model.ViewerFirstSeenRank, error) {
+	var r model.ViewerFirstSeenRank
+	var found int
+	err := d.sql.QueryRowContext(ctx, `
+WITH ch AS (SELECT id FROM chat_channels WHERE channel_id = ?),
+fs AS (
+	SELECT s.sender_channel_id AS sender_channel_id, MIN(d.date_ymd) AS first_seen
+	FROM chat_day_counts d
+	JOIN chat_senders s ON s.id = d.sender_id
+	WHERE d.channel_id = (SELECT id FROM ch)
+	GROUP BY d.sender_id
+),
+me AS (SELECT first_seen FROM fs WHERE sender_channel_id = ?)
+SELECT
+	COALESCE((SELECT first_seen FROM me), 0),
+	COUNT(*),
+	COALESCE(SUM(CASE
+		WHEN EXISTS (SELECT 1 FROM me) AND (
+			fs.first_seen < (SELECT first_seen FROM me)
+			OR (fs.first_seen = (SELECT first_seen FROM me) AND fs.sender_channel_id < ?)
+		) THEN 1 ELSE 0 END), 0),
+	EXISTS (SELECT 1 FROM me)
+FROM fs;`, channelID, senderID, senderID).Scan(&r.FirstSeenYMD, &r.TotalSenders, &r.EarlierCount, &found)
+	r.Found = found != 0
+	return r, err
 }
 
 func (d *DB) PruneExpiredChat(ctx context.Context, cutoffYMD int, cutoffText string) error {

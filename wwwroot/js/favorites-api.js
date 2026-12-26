@@ -16,9 +16,19 @@ export async function listFavorites() {
   return response.json();
 }
 
-export async function setFavoriteCategory(token, platform, channelId, category) {
-  const response = await fetch(
-    `/api/favorites/${encodeURIComponent(platform)}/${encodeURIComponent(channelId)}/category`,
+async function requestFavorite(platform, channelId, suffix, options, errorMessage) {
+  const url = `/api/favorites/${encodeURIComponent(platform)}/${encodeURIComponent(channelId)}${suffix}`;
+  const response = await fetch(url, options);
+  if (!response.ok) {
+    throw new Error(errorMessage);
+  }
+}
+
+export function setFavoriteCategory(token, platform, channelId, category) {
+  return requestFavorite(
+    platform,
+    channelId,
+    "/category",
     {
       method: "PUT",
       headers: {
@@ -27,21 +37,19 @@ export async function setFavoriteCategory(token, platform, channelId, category) 
       },
       body: JSON.stringify({ category }),
     },
+    "category update failed",
   );
-  if (!response.ok) {
-    throw new Error("category update failed");
-  }
 }
 
-export async function toggleFavorite(token, platform, channelId, removing) {
-  const response = await fetch(
-    `/api/favorites/${encodeURIComponent(platform)}/${encodeURIComponent(channelId)}`,
+export function toggleFavorite(token, platform, channelId, removing) {
+  return requestFavorite(
+    platform,
+    channelId,
+    "",
     {
       method: removing ? "DELETE" : "PUT",
       headers: { RequestVerificationToken: token },
     },
+    "favorite update failed",
   );
-  if (!response.ok) {
-    throw new Error("favorite update failed");
-  }
 }

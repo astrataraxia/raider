@@ -1,5 +1,18 @@
 # Raider 릴리스 기록.
 
+## v3.0.3. 2026-12-26.
+
+- **핵심 버그 및 보안 수정**:
+  - **SOOP `ChannelID` 매핑 복구**: `mapSoopBroadcasts`가 `ChannelID`에 `user_id` 대신 `broad_no`를 넣던 회귀 버그를 수정하고 양수 `broad_no` 검증을 추가해 SOOP 즐겨찾기 라이브 매칭과 오프라인 스테이션 링크(`/station/<user_id>`)를 정상화했다.
+  - **OAuth Login CSRF 방어**: `/auth/chzzk/callback`에서 `raider-oauth-state` 쿠키와 `state` 쿼리를 상수 시간 비교(`subtle.ConstantTimeCompare`)로 검증하도록 보강했다.
+  - **안정성·엣지케이스 수정**: `formatInt64(math.MinInt64)` 무한 재귀 수정, `SnapshotStore.ApplyFailure` 시 `ObservedAt` 보존(stale 감지 복구), `ChatWorker` DB 일시 오류 시 활성 WebSocket 유지 및 `pruneIfDue` 실패 후 당일 재시도 허용, CHZZK 커서 순환·최대 페이지 가드, HTTP 비정상 응답 본문 드레인 및 크기 제한, `ParseYMD` 달력 롤오버 차단, `ParseDuration` 음수 일수 부호 수정, DB 초기화 오류·핸들 누수 수정, 수동 새로고침 종료 대기(`Registry.Wait`), 템플릿 `sync.Pool` 버퍼 렌더링, 프론트엔드 드래그 후 클릭 무반응 버그(`favorites-list.js`) 수정을 반영했다.
+- **성능 및 시간복잡도 개선**:
+  - **리캡 집계 최적화**: `handleRecap`의 이중 `BuildViewerRecap` 호출과 전체 채널 시청자 로딩(`O(U log U)`)을 제거하고, `FindHomeChannelID` + SQLite 단일 행 순위 쿼리(`QueryChannelViewerFirstSeenRank`) + `O(U)` 무할당 순위 계산으로 전환했다.
+  - **스냅샷·검색·인기 태그 캐싱**: `NewStream` 사전 정규화 검색 필드와 `Snapshot`의 `sync.Once` 인덱스(`FindByChannel`, `SettledByChannel`, `PopularTags`)를 도입하고, 플랫폼별 정렬 슬라이스 `O(N)` 병합(`MergeSortedDisjoint`)과 `Platform`/`apperr`/`buildIndexURL`의 호출당 `map` 할당 제거를 적용했다.
+  - **SOOP 병렬 수집 및 SQLite 쓰기 절감**: SOOP 2페이지 이후 수집을 최대 4워커 병렬 처리로 전환하고, `IncrementChatCounts`/`RecordBroadcastDays`에 트랜잭션 `PrepareContext`와 커밋 후 반영되는 인메모리 ID 캐시 및 당일 중복 방송일 쓰기 생략을 적용했다.
+  - **고빈도 자료구조·DOM 정리**: `StatusLog` 고정 링 버퍼화, `OAuthStateStore` 크기 상한(`4096`), `ParseChatFrame` 무복사 `bytes.TrimSpace`, `favorites-list.js` `DocumentFragment` 일괄 렌더링·인플레이스 카테고리 접기를 적용했다.
+- **중복 및 데드코드 정리**: `model.ChannelKey`, `util.DefaultNow`, `doJSON` 재사용, `favorites-api.js` 공통 요청 헬퍼 추출, 미사용 `DB.QueryChannelFirstSeen` 및 `Worker.StartCollectOnce` 제거를 완료했다.
+
 ## v3.0.2. 2026-12-17.
 
 - **새로고침(`multipart/form-data`) 및 수집 상태 반영 버그 수정**: `refresh.js`가 `FormData`로 전송하는 새로고침 요청을 `parseRequestForm`으로 정상 파싱해 CSRF 검증 실패(`400`)를 해결하고, `StartCollectOnce`로 수집 시작 직후 `isRefreshing` 상태를 즉시 반영하도록 수정했다.

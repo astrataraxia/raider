@@ -52,7 +52,6 @@ export function startFavorites() {
   }
 
   function render() {
-    list.replaceChildren();
     document.querySelectorAll(".favorite-toggle").forEach((button) => {
       const card = button.closest(".stream-card");
       const favorite = favorites.has(favoriteKey(card.dataset.platform, card.dataset.channelId));
@@ -63,13 +62,15 @@ export function startFavorites() {
     });
 
     const customCategories = readList(storageKeys.customCategories);
+    const customCategorySet = new Set(customCategories);
     if (favorites.size === 0 && customCategories.length === 0) {
+      list.replaceChildren();
       status.textContent = "즐겨찾기한 방송인이 없습니다.";
       return;
     }
 
     status.textContent = `${favorites.size}명`;
-    const grouped = {};
+    const grouped = Object.create(null);
     const allCategories = new Set(["기본"]);
     customCategories.forEach((cat) => {
       allCategories.add(cat);
@@ -86,7 +87,7 @@ export function startFavorites() {
       grouped[cat].push(fav);
     });
 
-    const orderMap = {};
+    const orderMap = Object.create(null);
     readList(storageKeys.categoryOrder).forEach((cat, index) => {
       orderMap[cat] = index;
     });
@@ -105,10 +106,11 @@ export function startFavorites() {
       return a.localeCompare(b);
     });
     const collapsedCategories = new Set(readList(storageKeys.collapsedCategories));
+    const fragment = document.createDocumentFragment();
 
     categoriesList.forEach((cat) => {
       const items = grouped[cat];
-      if ((!items || items.length === 0) && !customCategories.includes(cat)) {
+      if ((!items || items.length === 0) && !customCategorySet.has(cat)) {
         return;
       }
 
@@ -132,13 +134,15 @@ export function startFavorites() {
       headerDiv.append(toggleSpan, nameSpan);
       groupDiv.append(headerDiv);
       headerDiv.addEventListener("click", () => {
-        if (collapsedCategories.has(cat)) {
-          collapsedCategories.delete(cat);
-        } else {
+        const nextCollapsed = !collapsedCategories.has(cat);
+        if (nextCollapsed) {
           collapsedCategories.add(cat);
+        } else {
+          collapsedCategories.delete(cat);
         }
         writeJson(storageKeys.collapsedCategories, Array.from(collapsedCategories));
-        render();
+        groupDiv.classList.toggle("is-collapsed", nextCollapsed);
+        toggleSpan.textContent = nextCollapsed ? "▸" : "▾";
       });
       headerDiv.addEventListener("dragstart", (event) => {
         event.dataTransfer.setData("text/plain", JSON.stringify({ type: "category", category: cat }));
@@ -226,6 +230,9 @@ export function startFavorites() {
           });
           item.addEventListener("dragend", () => {
             item.classList.remove("is-dragging");
+            window.setTimeout(() => {
+              dragged = false;
+            }, 0);
           });
 
           const dot = document.createElement("span");
@@ -255,8 +262,9 @@ export function startFavorites() {
       }
 
       groupDiv.append(itemsDiv);
-      list.append(groupDiv);
+      fragment.append(groupDiv);
     });
+    list.replaceChildren(fragment);
   }
 
   async function finishWrite() {

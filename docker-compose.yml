@@ -2,7 +2,7 @@ services:
   raider-data-init:
     image: ${RAIDER_IMAGE:-raider:local}
     pull_policy: always
-    user: root
+    user: "0:0"
     entrypoint: ["/raider", "--init-data", "/data"]
     volumes:
       - "${RAIDER_DATA_PATH:-./data}:/data"

@@ -1,10 +1,15 @@
 package service
 
 import (
+	"context"
+	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/astrataraxia/raider/internal/config"
 	"github.com/astrataraxia/raider/internal/model"
+	"github.com/astrataraxia/raider/internal/repository"
 )
 
 func TestChatFrameAndServerNumber(t *testing.T) {
@@ -60,6 +65,10 @@ func TestBuildViewerRecap(t *testing.T) {
 	}
 	names := map[string]string{"c1": "HomeStreamer"}
 
+	if home := FindHomeChannelID(days); home != "c1" {
+		t.Fatalf("FindHomeChannelID() = %q, want c1", home)
+	}
+
 	r := BuildViewerRecap("me", days, bDays, firstSeen, names)
 	if r.HomeChannelID != "c1" || r.HomeChannelName != "HomeStreamer" {
 		t.Fatalf("unexpected home: %+v", r)
@@ -69,5 +78,60 @@ func TestBuildViewerRecap(t *testing.T) {
 	}
 	if r.LongestStreak != 1 || r.CurrentStreak != 1 {
 		t.Fatalf("unexpected streaks: longest=%d current=%d", r.LongestStreak, r.CurrentStreak)
+	}
+}
+
+func TestChatWorkerPruneRetriesAfterError(t *testing.T) {
+	db, err := repository.NewDB(filepath.Join(t.TempDir(), "chat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	w := NewChatWorker(config.ChatOptions{Enabled: true, RetentionDays: 7}, db, NewSnapshotStore(model.AllPlatforms), nil, nil, func() time.Time { return now })
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w.pruneIfDue(canceledCtx)
+	if w.lastPrunedKST != "" {
+		t.Fatalf("lastPrunedKST set despite failed prune: %q", w.lastPrunedKST)
+	}
+
+	w.pruneIfDue(context.Background())
+	if w.lastPrunedKST == "" {
+		t.Fatal("expected lastPrunedKST to be set after successful prune")
+	}
+}
+
+func BenchmarkBuildViewerRecap(b *testing.B) {
+	days := make([]model.ViewerDayCount, 200)
+	bDays := make([]string, 100)
+	for i := range days {
+		days[i] = model.ViewerDayCount{ChannelID: "c" + strconv.Itoa(i%5), DateYMD: 20260101 + (i % 28), Count: int64(i + 1)}
+	}
+	for i := range bDays {
+		bDays[i] = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i).Format("2006-01-02")
+	}
+	firstSeen := make([]model.SenderFirstSeen, 5000)
+	for i := range firstSeen {
+		firstSeen[i] = model.SenderFirstSeen{SenderChannelID: "u" + strconv.Itoa(i), FirstSeenYMD: 20260101 + (i % 28)}
+	}
+	names := map[string]string{"c0": "Home"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = BuildViewerRecap("u0", days, bDays, firstSeen, names)
+	}
+}
+
+func BenchmarkParseChatFrame(b *testing.B) {
+	frame := []byte(`{"cmd":93101,"bdy":[{"uid":"u1","msgTime":1700000000,"msg":"hello"},{"uid":"anonymous","profile":"{\"userIdHash\":\"u2\"}","msgTime":1700000001}]}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_, _, _ = ParseChatFrame(frame)
 	}
 }

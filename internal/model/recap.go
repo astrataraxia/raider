@@ -19,6 +19,13 @@ type SenderFirstSeen struct {
 	FirstSeenYMD    int
 }
 
+type ViewerFirstSeenRank struct {
+	FirstSeenYMD int
+	TotalSenders int
+	EarlierCount int
+	Found        bool
+}
+
 type RecapChannel struct {
 	ChannelID, Name string
 	Count           int64
