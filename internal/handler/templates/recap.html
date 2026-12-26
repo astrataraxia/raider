@@ -27,10 +27,19 @@
             {{end}}
             <p class="recap-note">채팅 건수는 SQLite에 남습니다. 로그인만 풀린 것이면 같은 계정으로 다시 들어오면 통계가 이어집니다.</p>
             <p><a class="recap-link" href="/auth/chzzk">치지직으로 로그인</a></p>
-        {{else if ne .CollectionStartedOn ""}}
-            <p class="recap-note">수집일: {{.CollectionStartedOn}}부터. 그 전 기록은 모으지 않았습니다. 감시하지 않는 채널은 세지 않습니다.</p>
         {{else}}
-            <p class="recap-note">아직 모은 채팅이 없습니다. 치지직은 과거 채팅 목록을 주지 않습니다. Raider가 켜져 있는 동안, 홈 즐겨찾기의 CHZZK 채널이 라이브일 때 친 채팅만 앞으로 쌓입니다. 쌓인 건수는 SQLite에 남고, 로그인 쿠키와는 별개입니다.</p>
+            <nav class="platform-filter recap-range-filter" aria-label="리캡 기간 필터">
+                <a class="filter-button {{if eq .Range "all"}}is-active{{end}}" href="/recap">전체 기간</a>
+                <a class="filter-button {{if eq .Range "90d"}}is-active{{end}}" href="/recap?range=90d">최근 90일</a>
+                <a class="filter-button {{if eq .Range "30d"}}is-active{{end}}" href="/recap?range=30d">최근 30일</a>
+            </nav>
+            {{if ne .CollectionStartedOn ""}}
+                <p class="recap-note">수집일: {{.CollectionStartedOn}}부터. 고인물 뱃지는 본진 전체 누적 기준이며, 출석·비중·활동 지표는 선택한 기간 기준입니다.</p>
+            {{else if ne .Range "all"}}
+                <p class="recap-note">선택한 기간에 기록된 채팅이 없습니다. 전체 기간으로 전환해 확인해 보세요.</p>
+            {{else}}
+                <p class="recap-note">아직 모은 채팅이 없습니다. 치지직은 과거 채팅 목록을 주지 않습니다. Raider가 켜져 있는 동안, 홈 즐겨찾기의 CHZZK 채널이 라이브일 때 친 채팅만 앞으로 쌓입니다. 쌓인 건수는 SQLite에 남고, 로그인 쿠키와는 별개입니다.</p>
+            {{end}}
         {{end}}
 
         {{if and (gt .Recap.TotalChats 0) (ne .Recap.HomeChannelID "")}}

@@ -159,3 +159,43 @@ func TestViewerFirstSeenRank(t *testing.T) {
 		t.Fatalf("unexpected rank for missing sender: %+v, err=%v", rankMissing, err)
 	}
 }
+
+func TestCategoryOpsAndNameSync(t *testing.T) {
+	ctx := context.Background()
+	db, err := NewDB(filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertFavorite(ctx, model.Favorite{Platform: model.PlatformChzzk, ChannelID: "c1", StreamerName: "OldName", Category: "게임"}); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := db.SyncFavoriteNames(ctx, map[model.ChannelKey]string{{Platform: model.PlatformChzzk, ChannelID: "c1"}: "NewName"})
+	if err != nil || changed != 1 {
+		t.Fatalf("SyncFavoriteNames = %d, %v, want 1", changed, err)
+	}
+	changed2, err := db.SyncFavoriteNames(ctx, map[model.ChannelKey]string{{Platform: model.PlatformChzzk, ChannelID: "c1"}: "NewName"})
+	if err != nil || changed2 != 0 {
+		t.Fatalf("SyncFavoriteNames repeat = %d, %v, want 0", changed2, err)
+	}
+	if err := db.RenameFavoriteCategory(ctx, "게임", "RPG"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RenameFavoriteCategory(ctx, "기본", "기타"); err == nil {
+		t.Fatal("expected rename of default category to fail")
+	}
+	list, _ := db.ListFavorites(ctx)
+	if len(list) != 1 || list[0].StreamerName != "NewName" || list[0].Category != "RPG" {
+		t.Fatalf("unexpected favorite after sync+rename: %+v", list)
+	}
+	if err := db.DeleteFavoriteCategory(ctx, "RPG"); err != nil {
+		t.Fatal(err)
+	}
+	list, _ = db.ListFavorites(ctx)
+	if list[0].Category != "기본" {
+		t.Fatalf("category after delete = %q, want 기본", list[0].Category)
+	}
+}

@@ -24,7 +24,7 @@ import (
 	"github.com/astrataraxia/raider/internal/service"
 )
 
-const Version = "3.0.3"
+const Version = "3.1.0"
 
 func main() { os.Exit(run(os.Args[1:])) }
 
@@ -80,8 +80,11 @@ func run(args []string) int {
 	statusLog := service.NewStatusLog()
 	hc := &http.Client{Timeout: 30 * time.Second}
 	chzzkClient := service.NewChzzkClient(hc, "", cfg.Chzzk, nil)
+	syncNames := makeFavoriteNameSyncer(db)
 	chzzkW := service.NewWorker(chzzkClient, snaps, cfg.Collection.Chzzk, reg, statusLog, nil)
 	soopW := service.NewWorker(service.NewSoopClient(hc, "", cfg.Soop, nil), snaps, cfg.Collection.Soop, reg, statusLog, nil)
+	chzzkW.SetOnSuccess(syncNames)
+	soopW.SetOnSuccess(syncNames)
 	chatW := service.NewChatWorker(cfg.Chat, db, snaps, hc, statusLog, nil)
 	srv, err := handler.NewServer(handler.Dependencies{
 		Config: cfg, DB: db, Snapshots: snaps, Registry: reg, StatusLog: statusLog,
@@ -93,6 +96,23 @@ func run(args []string) int {
 	}
 	httpServer := &http.Server{Addr: ":" + cfg.HTTPPort, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	return serve(ctx, stop, httpServer, reg, chzzkW.Run, soopW.Run, chatW.Run)
+}
+
+func makeFavoriteNameSyncer(db *repository.DB) func(context.Context, []model.Stream) {
+	return func(ctx context.Context, streams []model.Stream) {
+		names := make(map[model.ChannelKey]string, len(streams))
+		for _, st := range streams {
+			k := model.ChannelKey{Platform: st.Platform, ChannelID: st.ChannelID}
+			if _, exists := names[k]; !exists {
+				names[k] = st.StreamerName
+			}
+		}
+		if updated, err := db.SyncFavoriteNames(ctx, names); err != nil {
+			slog.Warn("failed to sync favorite streamer names", "err", err)
+		} else if updated > 0 {
+			slog.Info("Synced updated favorite streamer names", "count", updated)
+		}
+	}
 }
 
 func serve(ctx context.Context, stop context.CancelFunc, httpServer *http.Server, reg *service.Registry, runners ...func(context.Context)) int {

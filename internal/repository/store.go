@@ -169,6 +169,68 @@ func (d *DB) UpdateFavoriteCategory(ctx context.Context, p model.Platform, cid, 
 	return err
 }
 
+func (d *DB) RenameFavoriteCategory(ctx context.Context, oldCategory, newCategory string) error {
+	oldCat, newCat := strings.TrimSpace(oldCategory), strings.TrimSpace(newCategory)
+	if oldCat == "" || newCat == "" || oldCat == "기본" || len(newCat) > 100 {
+		return fmt.Errorf("invalid category rename")
+	}
+	_, err := d.sql.ExecContext(ctx, `UPDATE Favorites SET category = ?, updated_at_utc = ? WHERE category = ?;`,
+		newCat, time.Now().UTC().Format(time.RFC3339Nano), oldCat)
+	return err
+}
+
+func (d *DB) DeleteFavoriteCategory(ctx context.Context, category string) error {
+	cat := strings.TrimSpace(category)
+	if cat == "" || cat == "기본" {
+		return fmt.Errorf("invalid category delete")
+	}
+	_, err := d.sql.ExecContext(ctx, `UPDATE Favorites SET category = '기본', updated_at_utc = ? WHERE category = ?;`,
+		time.Now().UTC().Format(time.RFC3339Nano), cat)
+	return err
+}
+
+func (d *DB) SyncFavoriteNames(ctx context.Context, names map[model.ChannelKey]string) (int, error) {
+	if len(names) == 0 {
+		return 0, nil
+	}
+	favs, err := d.ListFavorites(ctx)
+	if err != nil {
+		return 0, err
+	}
+	type change struct {
+		p    model.Platform
+		cid  string
+		name string
+	}
+	var changes []change
+	for _, f := range favs {
+		if fresh := strings.TrimSpace(names[model.ChannelKey{Platform: f.Platform, ChannelID: f.ChannelID}]); fresh != "" && fresh != f.StreamerName {
+			changes = append(changes, change{p: f.Platform, cid: f.ChannelID, name: fresh})
+		}
+	}
+	if len(changes) == 0 {
+		return 0, nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	err = d.withTx(ctx, func(tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, `UPDATE Favorites SET streamer_name = ?, updated_at_utc = ? WHERE LOWER(Platform) = ? AND channel_id = ?;`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, ch := range changes {
+			if _, err := stmt.ExecContext(ctx, ch.name, now, string(ch.p), ch.cid); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return len(changes), nil
+}
+
 func favoriteStatusRank(status string) int {
 	switch status {
 	case "live":
@@ -373,15 +435,23 @@ func (d *DB) IncrementChatCounts(ctx context.Context, deltas []model.ChatDelta) 
 }
 
 func (d *DB) QueryViewerCounts(ctx context.Context, senderID string) ([]model.ViewerDayCount, error) {
+	return d.QueryViewerCountsSince(ctx, senderID, 0)
+}
+
+func (d *DB) QueryViewerCountsSince(ctx context.Context, senderID string, minYMD int) ([]model.ViewerDayCount, error) {
 	return queryRows(ctx, d, func(r *sql.Rows) (model.ViewerDayCount, bool, error) {
 		var v model.ViewerDayCount
 		return v, true, r.Scan(&v.ChannelID, &v.DateYMD, &v.Count)
-	}, `SELECT ch.channel_id, d.date_ymd, d.count FROM chat_day_counts d JOIN chat_channels ch ON ch.id = d.channel_id JOIN chat_senders sn ON sn.id = d.sender_id WHERE sn.sender_channel_id = ? ORDER BY d.date_ymd ASC, ch.channel_id ASC;`, senderID)
+	}, `SELECT ch.channel_id, d.date_ymd, d.count FROM chat_day_counts d JOIN chat_channels ch ON ch.id = d.channel_id JOIN chat_senders sn ON sn.id = d.sender_id WHERE sn.sender_channel_id = ? AND d.date_ymd >= ? ORDER BY d.date_ymd ASC, ch.channel_id ASC;`, senderID, minYMD)
 }
 
 func (d *DB) QueryBroadcastDays(ctx context.Context, channelID string) ([]string, error) {
+	return d.QueryBroadcastDaysSince(ctx, channelID, "")
+}
+
+func (d *DB) QueryBroadcastDaysSince(ctx context.Context, channelID, minDateKST string) ([]string, error) {
 	return queryRows(ctx, d, func(r *sql.Rows) (string, bool, error) { var day string; return day, true, r.Scan(&day) },
-		`SELECT date_kst FROM broadcast_days WHERE channel_id = ? ORDER BY date_kst ASC;`, channelID)
+		`SELECT date_kst FROM broadcast_days WHERE channel_id = ? AND date_kst >= ? ORDER BY date_kst ASC;`, channelID, minDateKST)
 }
 
 func (d *DB) QueryChannelViewerFirstSeenRank(ctx context.Context, channelID, senderID string) (model.ViewerFirstSeenRank, error) {

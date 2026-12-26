@@ -4,7 +4,7 @@ CHZZK과 SOOP의 현재 라이브 방송을 한 화면에서 검색하고 탐색
 
 ## 현재 릴리스.
 
-- 버전: `v3.0.3`.
+- 버전: `v3.1.0`.
 - 런타임: Go 1.26 (`net/http`, `html/template`, `modernc.org/sqlite`, `coder/websocket`).
 - 저장 방식: 라이브는 `atomic.Pointer` 기반 불변 메모리 스냅샷, 공용 즐겨찾기와 CHZZK 채팅 날짜 건수는 서버 호스트 SQLite(`WAL`, `WITHOUT ROWID`).
 - 배포 방식: 단일 정적 Go 바이너리(`CGO_ENABLED=0`, `FROM scratch`) 컨테이너와 일회성 `--init-data` 권한 초기화 서비스.

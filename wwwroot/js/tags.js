@@ -9,7 +9,7 @@ export function startTags() {
   }
 
   const apply = (isOpen) => {
-    drawer.style.display = isOpen ? "block" : "none";
+    drawer.hidden = !isOpen;
     toggleBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
     toggleBtn.textContent = isOpen ? "태그 접기 -" : "태그 더 보기 +";
     toggleBtn.classList.toggle("is-open", isOpen);

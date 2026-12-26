@@ -1,5 +1,21 @@
 # Raider 릴리스 기록.
 
+## v3.1.0. 2026-12-26.
+
+- **운영 성능 및 안정성 보강**:
+  - **정적 자산 캐시 정책**: `?v=` 해시 쿼리가 붙은 정적 자산에 `Cache-Control: public, max-age=31536000, immutable`을 부여하고, 버전 쿼리 없는 요청은 `no-cache`로 재검증하도록 분리했다.
+  - **SOOP 카테고리 TTL 캐시**: 비어있지 않은 정상 카테고리 응답만 1시간 인메모리 캐싱해 불필요한 외부 API 반복 호출을 줄였다(오류·빈 응답은 캐시하지 않음).
+  - **`ChatWorker` 복원력 강화**: WebSocket `conn.Read`에 2분 읽기 데드라인을 도입해 half-open 좀비 소켓을 방지하고, jitter 기반 지수 백오프(`5s → 60s`, 안정 연결 30초 유지 시 초기화)와 `MessageTimeMs` 기반 정밀 날짜 집계(범위 검증 + 서버 시각 fallback)를 적용했다.
+  - **즐겨찾기 닉네임 자동 동기화**: 플랫폼 전체 수집 완료(`Settled`) 시 실제로 닉네임이 바뀐 즐겨찾기 행만 단일 트랜잭션으로 갱신한다.
+- **기능·관측성 확장**:
+  - **리캡 기간 필터 (하이브리드 뱃지)**: `/recap?range=all|90d|30d` 필터를 추가했다. `개근`·`일편단심`·`메뚜기`·출석률·연속 출석·월별 차트는 선택 기간 기준으로 계산하며, `고인물` 뱃지와 수집 시작일은 본진 전체 누적 기준을 유지한다.
+  - **검색 정렬 및 카테고리 편집/삭제**: 홈 라이브 목록 정렬(`?sort=viewers|platform|name`)과 즐겨찾기 카테고리 이름 변경(`PUT /api/favorites/categories/{category}`)·삭제(`DELETE /api/favorites/categories/{category}`, 소속 스트리머 `'기본'` 이동) API 및 사이드바 UI를 추가했다.
+  - **`/status` 관측성 보강**: 제네릭 고정 링 버퍼 기반 최근 20회 수집 이력(`최근 수집 이력`)과 CHZZK 채팅 대기 버퍼·마지막 저장 시각을 표시한다.
+- **보안·프론트엔드·CI/CD 강화**:
+  - **CSP 헤더**: HTML 응답에 요청별 nonce 기반 `Content-Security-Policy` 헤더(`script-src 'self' 'nonce-...'`, `img-src 'self' https: data:`, `object-src 'none'`, `frame-ancestors 'none'`)를 적용하고 `index.html`의 인라인 스타일을 제거했다.
+  - **프론트엔드 모듈 분리 및 단위 테스트**: `wwwroot/js/favorites-model.js`로 순수 그룹화·정렬·편집 로직을 분리(`render()` 복잡도 `61 → 5`)하고, 외부 패키지 없이 Node 내장 `node --test`(`test/js/favorites.test.mjs`)를 추가했다.
+  - **CI/CD 및 컨테이너 검증**: `Dockerfile`의 `golang:1.26-alpine` digest 고정, `actions/setup-go@v6` 업그레이드, `Verify release` 잡에 `node --test`와 컨테이너 스모크 테스트(`scripts/test_container_image.sh`)를 통합했다.
+
 ## v3.0.3. 2026-12-26.
 
 - **핵심 버그 및 보안 수정**:

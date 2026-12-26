@@ -22,10 +22,11 @@ import (
 )
 
 const (
-	maxJSONBodyBytes   = 16 << 20
-	maxDrainBodyBytes  = 64 << 10
-	maxChzzkPages      = 500
-	soopMaxConcurrency = 4
+	maxJSONBodyBytes     = 16 << 20
+	maxDrainBodyBytes    = 64 << 10
+	maxChzzkPages        = 500
+	soopMaxConcurrency   = 4
+	soopCategoryCacheTTL = time.Hour
 )
 
 var chzzkThumbReplacer = strings.NewReplacer("{type}", "480", "{TYPE}", "480")
@@ -218,16 +219,19 @@ func firstNonEmpty(vals ...string) string {
 }
 
 type SoopClient struct {
-	hc         *http.Client
-	baseURL    string
-	opts       config.SoopOptions
-	now        func() time.Time
-	retryDelay time.Duration
+	hc           *http.Client
+	baseURL      string
+	opts         config.SoopOptions
+	now          func() time.Time
+	retryDelay   time.Duration
+	catMu        sync.RWMutex
+	catNames     map[string]string
+	catFetchedAt time.Time
 }
 
 func NewSoopClient(hc *http.Client, baseURL string, opts config.SoopOptions, now func() time.Time) *SoopClient {
 	hc, baseURL, now = clientDefaults(hc, baseURL, "https://openapi.sooplive.com", now)
-	return &SoopClient{hc, baseURL, opts, now, time.Second}
+	return &SoopClient{hc: hc, baseURL: baseURL, opts: opts, now: now, retryDelay: time.Second}
 }
 
 func (c *SoopClient) Platform() model.Platform { return model.PlatformSoop }
@@ -366,6 +370,15 @@ func (c *SoopClient) getPageWithRetry(ctx context.Context, pageNo int) (int, []s
 }
 
 func (c *SoopClient) getCategoryNames(ctx context.Context) map[string]string {
+	now := c.now()
+	c.catMu.RLock()
+	if len(c.catNames) > 0 && now.Sub(c.catFetchedAt) < soopCategoryCacheTTL {
+		cached := c.catNames
+		c.catMu.RUnlock()
+		return cached
+	}
+	c.catMu.RUnlock()
+
 	out := map[string]string{}
 	var p struct {
 		Categories []soopCategory `json:"broad_category"`
@@ -381,6 +394,12 @@ func (c *SoopClient) getCategoryNames(ctx context.Context) map[string]string {
 			}
 		}
 		walk(p.Categories)
+	}
+	if len(out) > 0 {
+		c.catMu.Lock()
+		c.catNames = out
+		c.catFetchedAt = now
+		c.catMu.Unlock()
 	}
 	return out
 }

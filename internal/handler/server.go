@@ -112,6 +112,11 @@ func NewServer(deps Dependencies) (*Server, error) {
 		return nil, fmt.Errorf("parse templates: %w", err)
 	}
 	s.tmpl, s.mux = tmpl, http.NewServeMux()
+	s.registerRoutes()
+	return s, nil
+}
+
+func (s *Server) registerRoutes() {
 	for pat, h := range map[string]http.HandlerFunc{
 		"/": s.handleRoot, "GET /recap": s.handleRecap, "GET /status": s.handleStatus,
 		"GET /favicon.ico":        func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/favicon.svg", http.StatusFound) },
@@ -120,17 +125,27 @@ func NewServer(deps Dependencies) (*Server, error) {
 		"GET /api/refresh/status": s.handleRefreshStatus, "GET /api/favorites": s.handleGetFavorites,
 		"PUT /api/favorites/{platform}/{channelId}": s.handlePutFavorite, "DELETE /api/favorites/{platform}/{channelId}": s.handleDeleteFavorite,
 		"PUT /api/favorites/{platform}/{channelId}/category": s.handlePutFavoriteCategory,
+		"PUT /api/favorites/categories/{category}":           s.handleRenameFavoriteCategory,
+		"DELETE /api/favorites/categories/{category}":        s.handleDeleteFavoriteCategory,
 		"GET /auth/chzzk": s.handleChzzkLogin, "GET /auth/chzzk/callback": s.handleChzzkCallback, "POST /auth/logout": s.handleLogout,
 	} {
 		s.mux.HandleFunc(pat, h)
 	}
-	if s.StaticDir != "" {
-		fs := http.FileServer(noDirFS{http.Dir(s.StaticDir)})
-		for _, p := range []string{"GET /css/", "GET /js/", "GET /favicon.svg"} {
-			s.mux.Handle(p, fs)
-		}
+	if s.StaticDir == "" {
+		return
 	}
-	return s, nil
+	fs := http.FileServer(noDirFS{http.Dir(s.StaticDir)})
+	staticHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("v") != "" {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		fs.ServeHTTP(w, r)
+	})
+	for _, p := range []string{"GET /css/", "GET /js/", "GET /favicon.svg"} {
+		s.mux.Handle(p, staticHandler)
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -262,7 +277,17 @@ func (s *Server) assetURL(rel string) string {
 	return out
 }
 
+func newCSPNonce() string {
+	buf := make([]byte, 16)
+	_, _ = rand.Read(buf)
+	return base64.RawURLEncoding.EncodeToString(buf)
+}
+
 func (s *Server) render(w http.ResponseWriter, name string, data any) {
+	nonce := newCSPNonce()
+	if vm, ok := data.(map[string]any); ok {
+		vm["CSPNonce"] = nonce
+	}
 	buf := renderBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	defer func() {
@@ -275,6 +300,7 @@ func (s *Server) render(w http.ResponseWriter, name string, data any) {
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'nonce-"+nonce+"'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = buf.WriteTo(w)
 }
@@ -296,7 +322,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.Registry.TriggerCollectAll()
-		http.Redirect(w, r, buildIndexURL(r.FormValue("platform"), r.FormValue("tag"), r.FormValue("q"), strings.EqualFold(r.FormValue("fav"), "true"), r.FormValue("cat"), 0), http.StatusFound)
+		http.Redirect(w, r, buildIndexURL(r.FormValue("platform"), r.FormValue("tag"), r.FormValue("q"), strings.EqualFold(r.FormValue("fav"), "true"), r.FormValue("cat"), 0, normalizeSort(r.FormValue("sort"))), http.StatusFound)
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -309,33 +335,14 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	if p, err := model.ParsePlatform(q.Get("platform")); err == nil {
 		selPlat, platParam = &p, string(p)
 	}
-	tagParam, queryParam := strings.TrimSpace(q.Get("tag")), strings.TrimSpace(q.Get("q"))
+	tagParam, queryParam, sortParam := strings.TrimSpace(q.Get("tag")), strings.TrimSpace(q.Get("q")), normalizeSort(q.Get("sort"))
 	favOnly, catParam := strings.EqualFold(strings.TrimSpace(q.Get("fav")), "true"), ""
 	if favOnly {
 		catParam = strings.TrimSpace(q.Get("cat"))
 	}
 	snap := s.Snapshots.Current()
 	favList, _ := s.DB.ListFavorites(r.Context())
-	favRefs := make([]model.FavoriteRef, 0, len(favList))
-	catSet := make(map[string]struct{}, 8)
-	var allowedFavs map[model.ChannelKey]struct{}
-	if favOnly {
-		allowedFavs = make(map[model.ChannelKey]struct{}, len(favList))
-	}
-	for _, f := range favList {
-		favRefs = append(favRefs, model.FavoriteRef{Platform: f.Platform, ChannelID: f.ChannelID, Category: f.Category})
-		if f.Category != "" {
-			catSet[f.Category] = struct{}{}
-		}
-		if favOnly && (catParam == "" || strings.EqualFold(f.Category, catParam)) {
-			allowedFavs[model.ChannelKey{Platform: f.Platform, ChannelID: f.ChannelID}] = struct{}{}
-		}
-	}
-	favCats := make([]string, 0, len(catSet))
-	for c := range catSet {
-		favCats = append(favCats, c)
-	}
-	slices.Sort(favCats)
+	favRefs, favCats, allowedFavs := buildFavoriteFilters(favList, favOnly, catParam)
 	featured := service.BuildFeaturedPicks(snap.Streams, favRefs, nil)
 	matched := snap.Search(selPlat, tagParam, queryParam)
 	if favOnly {
@@ -344,6 +351,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 			return !ok
 		})
 	}
+	sortMatchedStreams(matched, sortParam)
 	totalViewers := 0
 	for _, st := range matched {
 		totalViewers += st.ViewerCount
@@ -365,9 +373,9 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		"Header": map[string]any{
 			"CurrentPage": "live", "StreamCount": len(matched), "HasStreamCount": true, "ShowRefresh": true,
 			"IsRefreshing": ss.refreshing, "SyncWarning": ss.warning, "SyncTitle": ss.title, "SyncDetail": ss.detail,
-			"Platform": platParam, "Tag": tagParam, "Query": queryParam, "FavoritesOnly": favOnly, "Category": catParam, "CSRFToken": s.ensureCSRF(w, r),
+			"Platform": platParam, "Tag": tagParam, "Query": queryParam, "FavoritesOnly": favOnly, "Category": catParam, "Sort": sortParam, "CSRFToken": s.ensureCSRF(w, r),
 		},
-		"FeaturedPicks": featured, "Platform": platParam, "Tag": tagParam, "Query": queryParam,
+		"FeaturedPicks": featured, "Platform": platParam, "Tag": tagParam, "Query": queryParam, "Sort": sortParam,
 		"FavoritesOnly": favOnly, "SelectedCategory": catParam, "FavoriteCategories": favCats,
 		"PopularTags": allPop[:min(len(allPop), 8)], "AllPopularTags": allPop,
 		"TotalResultCount": len(matched), "TotalViewers": totalViewers, "PageNumber": pageNum, "TotalPages": totalPages,
@@ -377,11 +385,74 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func buildFavoriteFilters(favList []model.Favorite, favOnly bool, catParam string) ([]model.FavoriteRef, []string, map[model.ChannelKey]struct{}) {
+	favRefs := make([]model.FavoriteRef, 0, len(favList))
+	catSet := make(map[string]struct{}, 8)
+	var allowedFavs map[model.ChannelKey]struct{}
+	if favOnly {
+		allowedFavs = make(map[model.ChannelKey]struct{}, len(favList))
+	}
+	for _, f := range favList {
+		favRefs = append(favRefs, model.FavoriteRef{Platform: f.Platform, ChannelID: f.ChannelID, Category: f.Category})
+		if f.Category != "" {
+			catSet[f.Category] = struct{}{}
+		}
+		if favOnly && (catParam == "" || strings.EqualFold(f.Category, catParam)) {
+			allowedFavs[model.ChannelKey{Platform: f.Platform, ChannelID: f.ChannelID}] = struct{}{}
+		}
+	}
+	favCats := make([]string, 0, len(catSet))
+	for c := range catSet {
+		favCats = append(favCats, c)
+	}
+	slices.Sort(favCats)
+	return favRefs, favCats, allowedFavs
+}
+
+func normalizeSort(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "platform":
+		return "platform"
+	case "name":
+		return "name"
+	default:
+		return ""
+	}
+}
+
+func sortMatchedStreams(streams []model.Stream, sortKey string) {
+	switch sortKey {
+	case "platform":
+		slices.SortFunc(streams, func(a, b model.Stream) int {
+			return cmp.Or(cmp.Compare(a.Platform.Order(), b.Platform.Order()), cmp.Compare(b.ViewerCount, a.ViewerCount), cmp.Compare(a.BroadcastID, b.BroadcastID))
+		})
+	case "name":
+		slices.SortFunc(streams, func(a, b model.Stream) int {
+			return cmp.Or(cmp.Compare(strings.ToLower(a.StreamerName), strings.ToLower(b.StreamerName)), cmp.Compare(b.ViewerCount, a.ViewerCount), cmp.Compare(a.BroadcastID, b.BroadcastID))
+		})
+	}
+}
+
+func parseRecapRange(raw string, now time.Time) (key string, minYMD int, minDateKST string) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "30d":
+		cutoff := now.In(util.SeoulLocation()).AddDate(0, 0, -29)
+		return "30d", util.DateYMD(cutoff), util.DateKST(cutoff)
+	case "90d":
+		cutoff := now.In(util.SeoulLocation()).AddDate(0, 0, -89)
+		return "90d", util.DateYMD(cutoff), util.DateKST(cutoff)
+	default:
+		return "all", 0, ""
+	}
+}
+
 func (s *Server) handleRecap(w http.ResponseWriter, r *http.Request) {
 	sess, signedIn := s.readSession(w, r)
+	rangeKey, minYMD, minDateKST := parseRecapRange(r.URL.Query().Get("range"), s.Now())
 	vm := map[string]any{
 		"Header":     map[string]any{"CurrentPage": "recap", "ShowLogout": signedIn, "CSRFToken": s.ensureCSRF(w, r)},
-		"IsSignedIn": signedIn, "LoginFailed": !signedIn && strings.EqualFold(r.URL.Query().Get("login"), "failed"), "Recap": model.ViewerRecap{},
+		"IsSignedIn": signedIn, "LoginFailed": !signedIn && strings.EqualFold(r.URL.Query().Get("login"), "failed"),
+		"Range": rangeKey, "Recap": model.ViewerRecap{},
 	}
 	if !signedIn {
 		s.render(w, "recap.html", vm)
@@ -389,7 +460,7 @@ func (s *Server) handleRecap(w http.ResponseWriter, r *http.Request) {
 	}
 	vm["ViewerName"] = sess.ChannelName
 	_ = s.DB.RegisterTrackedViewer(r.Context(), sess.ChannelID, s.Now())
-	days, err := s.DB.QueryViewerCounts(r.Context(), sess.ChannelID)
+	days, err := s.DB.QueryViewerCountsSince(r.Context(), sess.ChannelID, minYMD)
 	if err != nil || len(days) == 0 {
 		s.render(w, "recap.html", vm)
 		return
@@ -408,7 +479,7 @@ func (s *Server) handleRecap(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	homeID := service.FindHomeChannelID(days)
-	bDays, _ := s.DB.QueryBroadcastDays(r.Context(), homeID)
+	bDays, _ := s.DB.QueryBroadcastDaysSince(r.Context(), homeID, minDateKST)
 	rank, _ := s.DB.QueryChannelViewerFirstSeenRank(r.Context(), homeID, sess.ChannelID)
 	full := service.BuildViewerRecapWithRank(days, bDays, rank, names)
 	populateRecapViewModel(vm, full)
@@ -474,28 +545,50 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	chatCard := map[string]any{"Title": "CHZZK 채팅", "Pill": "비활성", "PillClass": "is-warn", "Lead": "채팅 수집이 꺼져 있습니다."}
 	if s.ChatWorker != nil && s.ChatWorker.Enabled() {
-		n := s.ChatWorker.ActiveSocketCount()
-		rows := []row{{"연결 소켓", strconv.Itoa(n)}}
-		if le := s.ChatWorker.LastError(); le != "" {
-			rows = append(rows, row{"최근 오류", le})
+		cs := s.ChatWorker.Stats()
+		rows := []row{
+			{"연결 소켓", strconv.Itoa(cs.ActiveSockets)},
+			{"대기 버퍼", strconv.Itoa(cs.PendingCount)},
+			{"마지막 저장", formatKoreanTime(cs.LastFlushAt)},
 		}
-		chatCard = map[string]any{"Title": "CHZZK 채팅", "Pill": "정상", "PillClass": "is-ok", "Lead": fmt.Sprintf("활성 소켓 %d개", n), "Rows": rows}
+		if cs.LastError != "" {
+			rows = append(rows, row{"최근 오류", cs.LastError})
+		}
+		chatCard = map[string]any{"Title": "CHZZK 채팅", "Pill": "정상", "PillClass": "is-ok", "Lead": fmt.Sprintf("활성 소켓 %d개", cs.ActiveSockets), "Rows": rows}
 	}
 	storageCard := map[string]any{"Title": "SQLite 저장소", "Pill": "정상", "PillClass": "is-ok", "Lead": "읽기/쓰기 가능", "Rows": []row{{"경로", s.DB.Path()}}}
 	if s.DB.CheckWritable(r.Context()) != nil {
 		storageCard["Pill"], storageCard["PillClass"], storageCard["Lead"] = "오류", "is-bad", "저장소 접근 실패"
 	}
-	var warnings []map[string]any
-	if s.StatusLog != nil {
-		for _, ev := range s.StatusLog.Recent() {
-			warnings = append(warnings, map[string]any{"ISOTime": ev.At.UTC().Format(time.RFC3339), "DisplayTime": formatKoreanTime(ev.At), "Platform": ev.Platform, "Operation": ev.Operation, "ErrorKind": ev.ErrorKind})
-		}
-	}
+	warnings, runs := buildStatusLogs(s.StatusLog)
 	s.render(w, "status.html", map[string]any{
 		"Header":     map[string]any{"CurrentPage": "status", "IsRefreshing": ss.refreshing, "SyncWarning": ss.partialFail || ss.initialFail || ss.configFail, "SyncTitle": ss.title, "SyncDetail": ss.detail},
 		"UptimeText": formatUptime(max(0, s.Now().Sub(s.StartedAt))), "MemoryText": formatBytes(util.MemoryBytes()),
-		"MemoryLimitText": limitText, "Platforms": platforms, "Chat": chatCard, "Storage": storageCard, "Warnings": warnings,
+		"MemoryLimitText": limitText, "Platforms": platforms, "Chat": chatCard, "Storage": storageCard, "Warnings": warnings, "Runs": runs,
 	})
+}
+
+func buildStatusLogs(log *service.StatusLog) ([]map[string]any, []map[string]any) {
+	if log == nil {
+		return nil, nil
+	}
+	var warnings []map[string]any
+	for _, ev := range log.Recent() {
+		warnings = append(warnings, map[string]any{"ISOTime": ev.At.UTC().Format(time.RFC3339), "DisplayTime": formatKoreanTime(ev.At), "Platform": ev.Platform, "Operation": ev.Operation, "ErrorKind": ev.ErrorKind})
+	}
+	var runs []map[string]any
+	for _, run := range log.RecentRuns() {
+		res, cls := fmt.Sprintf("성공 (%s개)", formatInt64(int64(run.Streams))), "is-ok"
+		if run.ErrorKind != "" {
+			res, cls = "실패 ("+run.ErrorKind+")", "is-bad"
+		}
+		runs = append(runs, map[string]any{
+			"ISOTime": run.At.UTC().Format(time.RFC3339), "DisplayTime": formatKoreanTime(run.At),
+			"Platform": run.Platform.Label(), "Duration": fmt.Sprintf("%dms", run.Duration.Milliseconds()),
+			"Result": res, "ResultClass": cls,
+		})
+	}
+	return warnings, runs
 }
 
 func (s *Server) writeHealth(w http.ResponseWriter, r *http.Request, includeSnapshots bool) {
@@ -587,23 +680,72 @@ func (s *Server) handleDeleteFavorite(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func decodeSmallJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var maxErr *http.MaxBytesError
+	if err := json.NewDecoder(r.Body).Decode(dst); errors.As(err, &maxErr) {
+		http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+		return false
+	} else if err != nil {
+		http.Error(w, "Bad Request", 400)
+		return false
+	}
+	return true
+}
+
 func (s *Server) handlePutFavoriteCategory(w http.ResponseWriter, r *http.Request) {
 	plat, cid, ok := s.parseFavCSRF(w, r)
 	if !ok {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var body struct{ Category string }
-	var maxErr *http.MaxBytesError
-	if err := json.NewDecoder(r.Body).Decode(&body); errors.As(err, &maxErr) {
-		http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
-	} else if err != nil || strings.TrimSpace(body.Category) == "" {
-		http.Error(w, "Bad Request", 400)
-	} else if s.DB.UpdateFavoriteCategory(r.Context(), plat, cid, body.Category) != nil {
-		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
-	} else {
-		w.WriteHeader(204)
+	if !decodeSmallJSON(w, r, &body) {
+		return
 	}
+	if strings.TrimSpace(body.Category) == "" {
+		http.Error(w, "Bad Request", 400)
+		return
+	}
+	if s.DB.UpdateFavoriteCategory(r.Context(), plat, cid, body.Category) != nil {
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (s *Server) handleRenameFavoriteCategory(w http.ResponseWriter, r *http.Request) {
+	oldCat := strings.TrimSpace(r.PathValue("category"))
+	if !s.validCSRF(r) || oldCat == "" || oldCat == "기본" || len(oldCat) > 100 {
+		http.Error(w, "Bad Request", 400)
+		return
+	}
+	var body struct{ Name string }
+	if !decodeSmallJSON(w, r, &body) {
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	if name == "" || name == "기본" || len(name) > 100 {
+		http.Error(w, "Bad Request", 400)
+		return
+	}
+	if s.DB.RenameFavoriteCategory(r.Context(), oldCat, name) != nil {
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (s *Server) handleDeleteFavoriteCategory(w http.ResponseWriter, r *http.Request) {
+	cat := strings.TrimSpace(r.PathValue("category"))
+	if !s.validCSRF(r) || cat == "" || cat == "기본" || len(cat) > 100 {
+		http.Error(w, "Bad Request", 400)
+		return
+	}
+	if s.DB.DeleteFavoriteCategory(r.Context(), cat) != nil {
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(204)
 }
 
 func (s *Server) handleChzzkLogin(w http.ResponseWriter, r *http.Request) {
@@ -684,8 +826,8 @@ func (s *Server) syncState(snap *model.Snapshot) syncInfo {
 	return info
 }
 
-func buildIndexURL(platform, tag, q string, fav bool, cat string, page int) string {
-	vals := make(url.Values, 6)
+func buildIndexURL(platform, tag, q string, fav bool, cat string, page int, sort ...string) string {
+	vals := make(url.Values, 7)
 	if s := strings.TrimSpace(platform); s != "" {
 		vals.Set("platform", s)
 	}
@@ -700,6 +842,11 @@ func buildIndexURL(platform, tag, q string, fav bool, cat string, page int) stri
 	}
 	if fav {
 		vals.Set("fav", "true")
+	}
+	if len(sort) > 0 {
+		if sk := normalizeSort(sort[0]); sk != "" {
+			vals.Set("sort", sk)
+		}
 	}
 	if page > 1 {
 		vals.Set("p", strconv.Itoa(page))

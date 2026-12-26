@@ -16,8 +16,13 @@ export async function listFavorites() {
   return response.json();
 }
 
-async function requestFavorite(platform, channelId, suffix, options, errorMessage) {
-  const url = `/api/favorites/${encodeURIComponent(platform)}/${encodeURIComponent(channelId)}${suffix}`;
+async function apiRequest(url, method, token, body, errorMessage) {
+  const headers = { RequestVerificationToken: token };
+  const options = { method, headers };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
   const response = await fetch(url, options);
   if (!response.ok) {
     throw new Error(errorMessage);
@@ -25,31 +30,19 @@ async function requestFavorite(platform, channelId, suffix, options, errorMessag
 }
 
 export function setFavoriteCategory(token, platform, channelId, category) {
-  return requestFavorite(
-    platform,
-    channelId,
-    "/category",
-    {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        RequestVerificationToken: token,
-      },
-      body: JSON.stringify({ category }),
-    },
-    "category update failed",
-  );
+  const url = `/api/favorites/${encodeURIComponent(platform)}/${encodeURIComponent(channelId)}/category`;
+  return apiRequest(url, "PUT", token, { category }, "category update failed");
 }
 
 export function toggleFavorite(token, platform, channelId, removing) {
-  return requestFavorite(
-    platform,
-    channelId,
-    "",
-    {
-      method: removing ? "DELETE" : "PUT",
-      headers: { RequestVerificationToken: token },
-    },
-    "favorite update failed",
-  );
+  const url = `/api/favorites/${encodeURIComponent(platform)}/${encodeURIComponent(channelId)}`;
+  return apiRequest(url, removing ? "DELETE" : "PUT", token, undefined, "favorite update failed");
+}
+
+export function renameFavoriteCategory(token, oldCategory, name) {
+  return apiRequest(`/api/favorites/categories/${encodeURIComponent(oldCategory)}`, "PUT", token, { name }, "category rename failed");
+}
+
+export function deleteFavoriteCategory(token, category) {
+  return apiRequest(`/api/favorites/categories/${encodeURIComponent(category)}`, "DELETE", token, undefined, "category delete failed");
 }

@@ -106,6 +106,19 @@ func TestChatWorkerPruneRetriesAfterError(t *testing.T) {
 	}
 }
 
+func TestChatMessageYMD(t *testing.T) {
+	// 2026-12-26 15:01 UTC == 2026-12-27 00:01 KST; msgTime is 2 minutes earlier -> 2026-12-26 KST.
+	fallback := time.Date(2026, 12, 26, 15, 1, 0, 0, time.UTC)
+	msgTs := time.Date(2026, 12, 26, 14, 59, 0, 0, time.UTC).UnixMilli()
+	if got := chatMessageYMD(msgTs, fallback); got != 20261226 {
+		t.Fatalf("chatMessageYMD(valid) = %d, want 20261226", got)
+	}
+	// Seconds-only / out-of-range value falls back to server clock.
+	if got := chatMessageYMD(1700000000, fallback); got != 20261227 {
+		t.Fatalf("chatMessageYMD(fallback) = %d, want 20261227", got)
+	}
+}
+
 func BenchmarkBuildViewerRecap(b *testing.B) {
 	days := make([]model.ViewerDayCount, 200)
 	bDays := make([]string, 100)

@@ -62,7 +62,17 @@ type RecapSession struct {
 	ExpiresAt   int64  `json:"exp"`
 }
 
+const CollectionRunCapacity = 20
+
 type StatusEvent struct {
 	At                             time.Time
 	Platform, Operation, ErrorKind string
+}
+
+type CollectionRun struct {
+	At        time.Time
+	Platform  Platform
+	Streams   int
+	Duration  time.Duration
+	ErrorKind string
 }

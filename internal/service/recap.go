@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	mathrand "math/rand/v2"
 	"net/http"
 	"net/url"
 	"slices"
@@ -28,6 +29,12 @@ const (
 	cmdPing, cmdPong, cmdChat = 0, 10000, 93101
 	OAuthStateTTL             = 10 * time.Minute
 	maxOAuthStates            = 4096
+	chatReadTimeout           = 2 * time.Minute
+	chatMinBackoff            = 5 * time.Second
+	chatMaxBackoff            = 60 * time.Second
+	chatStableConnDuration    = 30 * time.Second
+	minValidMsgTimeMs         = 1_000_000_000_000 // 2001-09-09 UTC
+	maxValidMsgTimeMs         = 4_102_444_800_000 // 2100-01-01 UTC
 )
 
 var pongPayload = []byte(`{"cmd":10000,"ver":"2"}`)
@@ -347,6 +354,7 @@ type ChatWorker struct {
 	pending                  map[chatKey]int64
 	sockets                  map[string]context.CancelFunc
 	lastPrunedKST, lastError string
+	lastFlushAt              time.Time
 	trackedSet, allowedSet   map[string]struct{}
 	recordedDateKST          string
 	recordedBroadcastChs     map[string]struct{}
@@ -367,9 +375,25 @@ func NewChatWorker(opts config.ChatOptions, db *repository.DB, snaps *SnapshotSt
 	}
 }
 
-func (w *ChatWorker) Enabled() bool          { return w.options.Enabled }
-func (w *ChatWorker) ActiveSocketCount() int { w.mu.Lock(); defer w.mu.Unlock(); return len(w.sockets) }
-func (w *ChatWorker) LastError() string      { w.mu.Lock(); defer w.mu.Unlock(); return w.lastError }
+type ChatStats struct {
+	ActiveSockets int
+	PendingCount  int
+	LastError     string
+	LastFlushAt   time.Time
+}
+
+func (w *ChatWorker) Enabled() bool { return w.options.Enabled }
+
+func (w *ChatWorker) Stats() ChatStats {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return ChatStats{
+		ActiveSockets: len(w.sockets),
+		PendingCount:  len(w.pending),
+		LastError:     w.lastError,
+		LastFlushAt:   w.lastFlushAt,
+	}
+}
 
 func (w *ChatWorker) Run(ctx context.Context) {
 	if !w.options.Enabled {
@@ -511,27 +535,46 @@ func (w *ChatWorker) openChatAccess(ctx context.Context, channelID string) (stri
 	return chatCID, strings.TrimSpace(tok.Content.AccessToken)
 }
 
+func jitteredDuration(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	spread := max(int64(1), int64(base)/2)
+	return base - base/4 + time.Duration(mathrand.Int64N(spread))
+}
+
+func (w *ChatWorker) recordDisconnect(channelID string, err error) {
+	w.mu.Lock()
+	w.lastError = err.Error()
+	w.mu.Unlock()
+	if w.statusLog != nil {
+		w.statusLog.Add(w.now(), "CHZZK", "chat", "Socket")
+	}
+	slog.Debug("CHZZK chat socket disconnected", "channelId", channelID, "err", err)
+}
+
 func (w *ChatWorker) runSocketLoop(ctx context.Context, channelID string) {
+	backoff := chatMinBackoff
 	for ctx.Err() == nil {
 		chatCID, token := w.openChatAccess(ctx, channelID)
 		if chatCID == "" || token == "" {
-			if !util.Sleep(ctx, 20*time.Second) {
+			if !util.Sleep(ctx, jitteredDuration(max(backoff, 20*time.Second))) {
 				return
 			}
+			backoff = min(backoff*2, chatMaxBackoff)
 			continue
 		}
+		connectedAt := w.now()
 		if err := w.connectAndRead(ctx, channelID, chatCID, token); err != nil && ctx.Err() == nil {
-			w.mu.Lock()
-			w.lastError = err.Error()
-			w.mu.Unlock()
-			if w.statusLog != nil {
-				w.statusLog.Add(w.now(), "CHZZK", "chat", "Socket")
-			}
-			slog.Debug("CHZZK chat socket disconnected", "channelId", channelID, "err", err)
+			w.recordDisconnect(channelID, err)
 		}
-		if !util.Sleep(ctx, 5*time.Second) {
+		if w.now().Sub(connectedAt) >= chatStableConnDuration {
+			backoff = chatMinBackoff
+		}
+		if !util.Sleep(ctx, jitteredDuration(backoff)) {
 			return
 		}
+		backoff = min(backoff*2, chatMaxBackoff)
 	}
 }
 
@@ -546,7 +589,9 @@ func (w *ChatWorker) connectAndRead(ctx context.Context, channelID, chatCID, tok
 		return err
 	}
 	for {
-		_, data, err := conn.Read(ctx)
+		readCtx, cancel := context.WithTimeout(ctx, chatReadTimeout)
+		_, data, err := conn.Read(readCtx)
+		cancel()
 		if err != nil {
 			return err
 		}
@@ -564,17 +609,29 @@ func (w *ChatWorker) connectAndRead(ctx context.Context, channelID, chatCID, tok
 	}
 }
 
+func chatMessageYMD(msgTimeMs int64, fallback time.Time) int {
+	if msgTimeMs >= minValidMsgTimeMs && msgTimeMs <= maxValidMsgTimeMs {
+		ts := time.UnixMilli(msgTimeMs)
+		diff := fallback.Sub(ts)
+		if diff >= -24*time.Hour && diff <= 24*time.Hour {
+			return util.DateYMD(ts)
+		}
+	}
+	return util.DateYMD(fallback)
+}
+
 func (w *ChatWorker) recordSenders(channelID string, senders []model.ChatSender) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if len(w.allowedSet) == 0 && len(w.trackedSet) == 0 {
 		return
 	}
-	ymd := util.DateYMD(w.now())
+	now := w.now()
 	for _, s := range senders {
 		_, ok1 := w.allowedSet[s.SenderChannelID]
 		_, ok2 := w.trackedSet[s.SenderChannelID]
 		if ok1 || ok2 {
+			ymd := chatMessageYMD(s.MessageTimeMs, now)
 			w.pending[chatKey{channelID, s.SenderChannelID, ymd}]++
 		}
 	}
@@ -601,5 +658,8 @@ func (w *ChatWorker) flushPending(ctx context.Context) error {
 		w.mu.Unlock()
 		return err
 	}
+	w.mu.Lock()
+	w.lastFlushAt = w.now()
+	w.mu.Unlock()
 	return nil
 }

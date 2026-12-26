@@ -265,3 +265,49 @@ func TestSoopConcurrentPages(t *testing.T) {
 		t.Fatalf("Collect() = %d, %v", len(streams), err)
 	}
 }
+
+func TestSoopCategoryCache(t *testing.T) {
+	catCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/broad/category/list" {
+			catCalls++
+			if catCalls == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{"broad_category":[{"cate_no":"10","cate_name":"토크"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"total_cnt":1,"page_no":"1","broad":[{"broad_no":"101","user_id":"u1","user_nick":"N","broad_title":"T","total_view_cnt":"5","broad_cate_no":"10"}]}`))
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	c := NewSoopClient(srv.Client(), srv.URL, config.SoopOptions{ClientID: "cid"}, func() time.Time { return now })
+
+	// 1st call fails category list -> must NOT cache empty map.
+	if _, err := c.Collect(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	// 2nd call fetches categories and caches them.
+	s2, err := c.Collect(context.Background(), nil)
+	if err != nil || len(s2) != 1 || len(s2[0].Tags) != 1 || s2[0].Tags[0] != "토크" {
+		t.Fatalf("2nd Collect() tags = %+v, err=%v", s2, err)
+	}
+	// 3rd call within TTL reuses cache.
+	now = now.Add(30 * time.Minute)
+	if _, err := c.Collect(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if catCalls != 2 {
+		t.Fatalf("category calls = %d, want 2 (1 failed + 1 cached)", catCalls)
+	}
+	// 4th call after TTL expires refreshes cache.
+	now = now.Add(time.Hour)
+	if _, err := c.Collect(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if catCalls != 3 {
+		t.Fatalf("category calls after TTL = %d, want 3", catCalls)
+	}
+}

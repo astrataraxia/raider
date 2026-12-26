@@ -184,6 +184,7 @@ type Worker struct {
 	options    config.CollectionOptions
 	statusLog  *StatusLog
 	now        func() time.Time
+	onSuccess  func(context.Context, []model.Stream)
 	collecting atomic.Bool
 	collectMu  sync.Mutex
 }
@@ -195,6 +196,8 @@ func NewWorker(src Source, snaps *SnapshotStore, opts config.CollectionOptions, 
 	}
 	return w
 }
+
+func (w *Worker) SetOnSuccess(fn func(context.Context, []model.Stream)) { w.onSuccess = fn }
 
 func (w *Worker) IsCollecting() bool { return w.collecting.Load() }
 
@@ -241,9 +244,13 @@ func (w *Worker) collectLocked(ctx context.Context) {
 		streams, err := w.source.Collect(aCtx, partial)
 		cancel()
 		if err == nil {
-			dur := time.Since(started)
-			w.snapshots.ApplySuccess(p, streams, w.now(), &dur)
+			dur, finishedAt := time.Since(started), w.now()
+			w.snapshots.ApplySuccess(p, streams, finishedAt, &dur)
+			w.recordRun(model.CollectionRun{At: finishedAt, Platform: p, Streams: len(streams), Duration: dur})
 			slog.Info("Platform collection completed", "platform", p.DisplayName(), "streams", len(streams), "ms", dur.Milliseconds())
+			if w.onSuccess != nil {
+				w.onSuccess(ctx, streams)
+			}
 			return
 		}
 		ce := apperr.ClassifyRequest(p.DisplayName(), err, ctx)
@@ -254,8 +261,9 @@ func (w *Worker) collectLocked(ctx context.Context) {
 			}
 			continue
 		}
-		dur := time.Since(started)
-		w.snapshots.ApplyFailure(p, ce.Kind, w.now(), &dur)
+		dur, finishedAt := time.Since(started), w.now()
+		w.snapshots.ApplyFailure(p, ce.Kind, finishedAt, &dur)
+		w.recordRun(model.CollectionRun{At: finishedAt, Platform: p, Duration: dur, ErrorKind: string(ce.Kind)})
 		slog.Warn("Platform collection failed", "platform", p.DisplayName(), "errorKind", ce.Kind, "ms", dur.Milliseconds())
 		w.logStatus(p.Label(), "collect", string(ce.Kind))
 		return
@@ -265,6 +273,12 @@ func (w *Worker) collectLocked(ctx context.Context) {
 func (w *Worker) logStatus(platform, op, errKind string) {
 	if w.statusLog != nil {
 		w.statusLog.Add(w.now(), platform, op, errKind)
+	}
+}
+
+func (w *Worker) recordRun(run model.CollectionRun) {
+	if w.statusLog != nil {
+		w.statusLog.RecordRun(run)
 	}
 }
 
@@ -334,15 +348,50 @@ func (r *Registry) IsAnyCollecting() bool {
 	return slices.ContainsFunc(r.workers, (*Worker).IsCollecting)
 }
 
+type ringBuffer[T any] struct {
+	buf   []T
+	head  int
+	count int
+}
+
+func newRingBuffer[T any](capacity int) ringBuffer[T] {
+	return ringBuffer[T]{buf: make([]T, capacity)}
+}
+
+func (r *ringBuffer[T]) push(item T) {
+	capLen := len(r.buf)
+	if r.count < capLen {
+		r.buf[(r.head+r.count)%capLen] = item
+		r.count++
+		return
+	}
+	r.buf[r.head] = item
+	r.head = (r.head + 1) % capLen
+}
+
+func (r *ringBuffer[T]) recent() []T {
+	if r.count == 0 {
+		return nil
+	}
+	capLen := len(r.buf)
+	out := make([]T, r.count)
+	for i := range r.count {
+		out[i] = r.buf[(r.head+r.count-1-i)%capLen]
+	}
+	return out
+}
+
 type StatusLog struct {
 	mu     sync.Mutex
-	events [model.StatusLogCapacity]model.StatusEvent
-	head   int
-	count  int
+	events ringBuffer[model.StatusEvent]
+	runs   ringBuffer[model.CollectionRun]
 }
 
 func NewStatusLog() *StatusLog {
-	return &StatusLog{}
+	return &StatusLog{
+		events: newRingBuffer[model.StatusEvent](model.StatusLogCapacity),
+		runs:   newRingBuffer[model.CollectionRun](model.CollectionRunCapacity),
+	}
 }
 
 func (l *StatusLog) Add(at time.Time, platform, operation, errorKind string) {
@@ -350,27 +399,24 @@ func (l *StatusLog) Add(at time.Time, platform, operation, errorKind string) {
 		return
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	ev := model.StatusEvent{At: at, Platform: platform, Operation: operation, ErrorKind: errorKind}
-	if l.count < model.StatusLogCapacity {
-		l.events[(l.head+l.count)%model.StatusLogCapacity] = ev
-		l.count++
-	} else {
-		l.events[l.head] = ev
-		l.head = (l.head + 1) % model.StatusLogCapacity
-	}
+	l.events.push(model.StatusEvent{At: at, Platform: platform, Operation: operation, ErrorKind: errorKind})
+	l.mu.Unlock()
 }
 
 func (l *StatusLog) Recent() []model.StatusEvent {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.count == 0 {
-		return nil
-	}
-	out := make([]model.StatusEvent, l.count)
-	for i := range l.count {
-		idx := (l.head + l.count - 1 - i) % model.StatusLogCapacity
-		out[i] = l.events[idx]
-	}
-	return out
+	return l.events.recent()
+}
+
+func (l *StatusLog) RecordRun(run model.CollectionRun) {
+	l.mu.Lock()
+	l.runs.push(run)
+	l.mu.Unlock()
+}
+
+func (l *StatusLog) RecentRuns() []model.CollectionRun {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.runs.recent()
 }

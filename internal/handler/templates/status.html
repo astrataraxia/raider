@@ -81,6 +81,19 @@
             </section>
         </div>
 
+        <section aria-labelledby="runs-heading">
+            <p class="section-label" id="runs-heading">최근 수집 이력</p>
+            <div class="status-card log-list">
+                {{if eq (len .Runs) 0}}
+                    <p class="status-lead">아직 완료된 수집 이력이 없습니다.</p>
+                {{else}}
+                    {{range $run := .Runs}}
+                        <p class="log-line"><time datetime="{{$run.ISOTime}}">{{$run.DisplayTime}}</time><b>{{$run.Platform}}</b><span>{{$run.Result}}</span><span>{{$run.Duration}}</span></p>
+                    {{end}}
+                {{end}}
+            </div>
+        </section>
+
         <section aria-labelledby="log-heading">
             <p class="section-label" id="log-heading">최근 경고</p>
             <div class="status-card log-list">

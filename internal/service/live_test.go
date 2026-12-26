@@ -109,10 +109,12 @@ func TestWorkerRetriesTransientErrors(t *testing.T) {
 		RetryMinimumDelay: time.Millisecond,
 		RetryMaximumDelay: 2 * time.Millisecond,
 	}, nil, slogBuf, nil)
+	hookCount := 0
+	w.SetOnSuccess(func(_ context.Context, streams []model.Stream) { hookCount = len(streams) })
 
 	w.CollectOnce(context.Background())
-	if calls.Load() != 2 {
-		t.Fatalf("calls = %d, want 2", calls.Load())
+	if calls.Load() != 2 || hookCount != 1 {
+		t.Fatalf("calls = %d hookCount = %d, want 2 and 1", calls.Load(), hookCount)
 	}
 	if !store.Current().IsReady() || len(store.Current().Streams) != 1 {
 		t.Fatalf("expected success after retry, got %+v", store.Current())
@@ -242,5 +244,17 @@ func TestRegistryTriggerCollectAllMarksCollectingImmediately(t *testing.T) {
 	}
 	if !store.Current().IsReady() {
 		t.Fatal("expected snapshot store to be ready after triggered collection")
+	}
+}
+
+func TestRunHistoryAndHook(t *testing.T) {
+	log := NewStatusLog()
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	for i := range model.CollectionRunCapacity + 3 {
+		log.RecordRun(model.CollectionRun{At: base.Add(time.Duration(i) * time.Second), Platform: model.PlatformChzzk, Streams: i})
+	}
+	runs := log.RecentRuns()
+	if len(runs) != model.CollectionRunCapacity || runs[0].Streams != model.CollectionRunCapacity+2 || runs[len(runs)-1].Streams != 3 {
+		t.Fatalf("unexpected ring buffer runs: len=%d first=%+v last=%+v", len(runs), runs[0], runs[len(runs)-1])
 	}
 }

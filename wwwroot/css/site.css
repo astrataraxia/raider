@@ -274,6 +274,62 @@ button.favorite-item {
   text-align: center;
 }
 
+.category-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.category-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.category-header:hover .category-actions,
+.category-header:focus-within .category-actions {
+  opacity: 1;
+}
+
+.category-action-btn {
+  border: 0;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 0.6875rem;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.category-action-btn:hover {
+  color: var(--color-text-primary);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.category-action-btn.is-danger:hover {
+  color: var(--color-brand);
+}
+
+.controls-tags-categories {
+  margin-top: 8px;
+}
+
+.sort-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.recap-range-filter {
+  margin-bottom: 16px;
+}
+
 .favorites-category.is-collapsed .category-items {
   display: none;
 }

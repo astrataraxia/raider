@@ -1,5 +1,22 @@
-// 즐겨찾기 목록을 그리고, 토글과 카테고리 이동을 서버에 반영한다.
-import { setFavoriteCategory, favoriteKey, listFavorites, readToken, toggleFavorite } from "#favorites-api";
+// 즐겨찾기 목록을 그리고, 토글과 카테고리 이동·편집을 서버에 반영한다.
+import {
+  deleteFavoriteCategory,
+  favoriteKey,
+  listFavorites,
+  readToken,
+  renameFavoriteCategory,
+  setFavoriteCategory,
+  toggleFavorite,
+} from "#favorites-api";
+import {
+  DEFAULT_CATEGORY,
+  groupFavorites,
+  removeFromList,
+  renameInList,
+  reorderList,
+  sortCategories,
+  sortCategoryItems,
+} from "#favorites-model";
 import { bindSidebar } from "#favorites-sidebar";
 import { readJson, storageKeys, writeJson } from "#storage";
 
@@ -51,7 +68,7 @@ export function startFavorites() {
     });
   }
 
-  function render() {
+  function syncToggleButtons() {
     document.querySelectorAll(".favorite-toggle").forEach((button) => {
       const card = button.closest(".stream-card");
       const favorite = favorites.has(favoriteKey(card.dataset.platform, card.dataset.channelId));
@@ -60,7 +77,195 @@ export function startFavorites() {
       button.setAttribute("aria-label", `${card.dataset.streamerName}${favorite ? " 즐겨찾기 제거" : " 즐겨찾기 추가"}`);
       button.setAttribute("title", favorite ? "즐겨찾기 제거" : "즐겨찾기 추가");
     });
+  }
 
+  function buildFavoriteItem(fav, cat) {
+    const item = document.createElement("button");
+    item.className = `favorite-item is-${fav.status}`;
+    item.draggable = true;
+    item.dataset.platform = fav.platform;
+    item.dataset.channelId = fav.channelId;
+    item.type = "button";
+    let dragged = false;
+    item.addEventListener("click", () => {
+      if (dragged) {
+        dragged = false;
+        return;
+      }
+      if (fav.watchUrl) {
+        window.open(fav.watchUrl, "_blank", "noopener,noreferrer");
+      }
+      if (fav.status === "live") {
+        item.dispatchEvent(new CustomEvent("raider:feature", {
+          bubbles: true,
+          detail: { platform: fav.platform, channelId: fav.channelId },
+        }));
+      }
+    });
+    item.addEventListener("dragstart", (event) => {
+      dragged = true;
+      event.dataTransfer.setData("text/plain", JSON.stringify({
+        type: "streamer",
+        platform: fav.platform,
+        channelId: fav.channelId,
+        sourceCategory: cat,
+      }));
+      event.dataTransfer.effectAllowed = "move";
+      item.classList.add("is-dragging");
+    });
+    item.addEventListener("dragend", () => {
+      item.classList.remove("is-dragging");
+      window.setTimeout(() => {
+        dragged = false;
+      }, 0);
+    });
+
+    const dot = document.createElement("span");
+    dot.className = "favorite-state-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const copy = document.createElement("span");
+    copy.className = "favorite-item-copy";
+    const name = document.createElement("strong");
+    name.textContent = fav.streamerName;
+    const state = document.createElement("span");
+    state.textContent = fav.status === "live" ? "라이브" : fav.status === "delayed" ? "상태 확인 지연" : "오프라인";
+    copy.append(name, state);
+    item.append(dot, copy);
+    if (fav.status === "live" && fav.viewerCount !== undefined && fav.viewerCount !== null) {
+      const viewerSpan = document.createElement("span");
+      viewerSpan.className = "favorite-viewer";
+      viewerSpan.textContent = fav.viewerCount.toLocaleString();
+      item.append(viewerSpan);
+    }
+    return item;
+  }
+
+  function buildCategoryActions(cat) {
+    const actions = document.createElement("span");
+    actions.className = "category-actions";
+
+    const renameBtn = document.createElement("button");
+    renameBtn.type = "button";
+    renameBtn.className = "category-action-btn";
+    renameBtn.textContent = "✎";
+    renameBtn.title = `${cat} 이름 변경`;
+    renameBtn.setAttribute("aria-label", `${cat} 카테고리 이름 변경`);
+    renameBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openCategoryDialog("rename", cat);
+    });
+
+    const deleteBtn = document.createElement("button");
+    deleteBtn.type = "button";
+    deleteBtn.className = "category-action-btn is-danger";
+    deleteBtn.textContent = "×";
+    deleteBtn.title = `${cat} 삭제 (스트리머는 기본으로 이동)`;
+    deleteBtn.setAttribute("aria-label", `${cat} 카테고리 삭제`);
+    let confirmTimer = 0;
+    const resetConfirm = () => {
+      window.clearTimeout(confirmTimer);
+      delete deleteBtn.dataset.confirm;
+      deleteBtn.textContent = "×";
+    };
+    deleteBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (deleteBtn.dataset.confirm !== "true") {
+        deleteBtn.dataset.confirm = "true";
+        deleteBtn.textContent = "삭제?";
+        confirmTimer = window.setTimeout(resetConfirm, 3000);
+        return;
+      }
+      resetConfirm();
+      void removeCategory(cat);
+    });
+    deleteBtn.addEventListener("blur", resetConfirm);
+
+    actions.append(renameBtn, deleteBtn);
+    return actions;
+  }
+
+  function buildCategoryGroup(cat, items, categoriesList, collapsedCategories) {
+    const isCollapsed = collapsedCategories.has(cat);
+    const groupDiv = document.createElement("div");
+    groupDiv.className = "favorites-category";
+    groupDiv.dataset.category = cat;
+    if (isCollapsed) {
+      groupDiv.classList.add("is-collapsed");
+    }
+
+    const headerDiv = document.createElement("div");
+    headerDiv.className = "category-header";
+    headerDiv.draggable = true;
+    headerDiv.dataset.category = cat;
+    const toggleSpan = document.createElement("span");
+    toggleSpan.className = "category-toggle-icon";
+    toggleSpan.textContent = isCollapsed ? "▸" : "▾";
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "category-name";
+    nameSpan.textContent = cat;
+    headerDiv.append(toggleSpan, nameSpan);
+    if (cat !== DEFAULT_CATEGORY) {
+      headerDiv.append(buildCategoryActions(cat));
+    }
+
+    headerDiv.addEventListener("click", () => {
+      const nextCollapsed = !collapsedCategories.has(cat);
+      if (nextCollapsed) {
+        collapsedCategories.add(cat);
+      } else {
+        collapsedCategories.delete(cat);
+      }
+      writeJson(storageKeys.collapsedCategories, Array.from(collapsedCategories));
+      groupDiv.classList.toggle("is-collapsed", nextCollapsed);
+      toggleSpan.textContent = nextCollapsed ? "▸" : "▾";
+    });
+    headerDiv.addEventListener("dragstart", (event) => {
+      event.dataTransfer.setData("text/plain", JSON.stringify({ type: "category", category: cat }));
+      event.dataTransfer.effectAllowed = "move";
+    });
+    bindDrop(headerDiv, "category-drag-over", (event) => {
+      try {
+        const data = JSON.parse(event.dataTransfer.getData("text/plain") || "{}");
+        if (data.type !== "category" || data.category === cat) {
+          return;
+        }
+        const nextOrder = reorderList(categoriesList, data.category, cat);
+        if (nextOrder) {
+          writeJson(storageKeys.categoryOrder, nextOrder);
+          render();
+        }
+      } catch {
+        // 잘못된 드래그 데이터는 순서를 바꾸지 않는다.
+      }
+    });
+    bindDrop(groupDiv, "drag-over", (event) => {
+      try {
+        const data = JSON.parse(event.dataTransfer.getData("text/plain") || "{}");
+        if (data.type === "streamer" && data.sourceCategory !== cat) {
+          void updateCategory(data.platform, data.channelId, cat);
+        }
+      } catch {
+        // 잘못된 드래그 데이터는 카테고리를 바꾸지 않는다.
+      }
+    });
+
+    const itemsDiv = document.createElement("div");
+    itemsDiv.className = "category-items";
+    if (items && items.length > 0) {
+      sortCategoryItems(items).forEach((fav) => itemsDiv.append(buildFavoriteItem(fav, cat)));
+    } else {
+      const emptyPlaceholder = document.createElement("div");
+      emptyPlaceholder.className = "favorite-item-empty-placeholder";
+      emptyPlaceholder.textContent = "여기에 스트리머를 드래그하세요.";
+      itemsDiv.append(emptyPlaceholder);
+    }
+
+    groupDiv.append(headerDiv, itemsDiv);
+    return groupDiv;
+  }
+
+  function render() {
+    syncToggleButtons();
     const customCategories = readList(storageKeys.customCategories);
     const customCategorySet = new Set(customCategories);
     if (favorites.size === 0 && customCategories.length === 0) {
@@ -70,41 +275,8 @@ export function startFavorites() {
     }
 
     status.textContent = `${favorites.size}명`;
-    const grouped = Object.create(null);
-    const allCategories = new Set(["기본"]);
-    customCategories.forEach((cat) => {
-      allCategories.add(cat);
-      if (!grouped[cat]) {
-        grouped[cat] = [];
-      }
-    });
-    favorites.forEach((fav) => {
-      const cat = fav.category || "기본";
-      allCategories.add(cat);
-      if (!grouped[cat]) {
-        grouped[cat] = [];
-      }
-      grouped[cat].push(fav);
-    });
-
-    const orderMap = Object.create(null);
-    readList(storageKeys.categoryOrder).forEach((cat, index) => {
-      orderMap[cat] = index;
-    });
-    const categoriesList = Array.from(allCategories).sort((a, b) => {
-      const idxA = orderMap[a] !== undefined ? orderMap[a] : 999999;
-      const idxB = orderMap[b] !== undefined ? orderMap[b] : 999999;
-      if (idxA !== idxB) {
-        return idxA - idxB;
-      }
-      if (a === "기본") {
-        return -1;
-      }
-      if (b === "기본") {
-        return 1;
-      }
-      return a.localeCompare(b);
-    });
+    const { grouped, allCategories } = groupFavorites(favorites.values(), customCategories);
+    const categoriesList = sortCategories(allCategories, readList(storageKeys.categoryOrder));
     const collapsedCategories = new Set(readList(storageKeys.collapsedCategories));
     const fragment = document.createDocumentFragment();
 
@@ -113,156 +285,7 @@ export function startFavorites() {
       if ((!items || items.length === 0) && !customCategorySet.has(cat)) {
         return;
       }
-
-      const isCollapsed = collapsedCategories.has(cat);
-      const groupDiv = document.createElement("div");
-      groupDiv.className = "favorites-category";
-      groupDiv.dataset.category = cat;
-      if (isCollapsed) {
-        groupDiv.classList.add("is-collapsed");
-      }
-
-      const headerDiv = document.createElement("div");
-      headerDiv.className = "category-header";
-      headerDiv.draggable = true;
-      headerDiv.dataset.category = cat;
-      const toggleSpan = document.createElement("span");
-      toggleSpan.className = "category-toggle-icon";
-      toggleSpan.textContent = isCollapsed ? "▸" : "▾";
-      const nameSpan = document.createElement("span");
-      nameSpan.textContent = cat;
-      headerDiv.append(toggleSpan, nameSpan);
-      groupDiv.append(headerDiv);
-      headerDiv.addEventListener("click", () => {
-        const nextCollapsed = !collapsedCategories.has(cat);
-        if (nextCollapsed) {
-          collapsedCategories.add(cat);
-        } else {
-          collapsedCategories.delete(cat);
-        }
-        writeJson(storageKeys.collapsedCategories, Array.from(collapsedCategories));
-        groupDiv.classList.toggle("is-collapsed", nextCollapsed);
-        toggleSpan.textContent = nextCollapsed ? "▸" : "▾";
-      });
-      headerDiv.addEventListener("dragstart", (event) => {
-        event.dataTransfer.setData("text/plain", JSON.stringify({ type: "category", category: cat }));
-        event.dataTransfer.effectAllowed = "move";
-      });
-      bindDrop(headerDiv, "category-drag-over", (event) => {
-        try {
-          const data = JSON.parse(event.dataTransfer.getData("text/plain") || "{}");
-          if (data.type !== "category" || data.category === cat) {
-            return;
-          }
-          const currentOrder = Array.from(categoriesList);
-          const fromIdx = currentOrder.indexOf(data.category);
-          const toIdx = currentOrder.indexOf(cat);
-          if (fromIdx > -1 && toIdx > -1) {
-            currentOrder.splice(fromIdx, 1);
-            currentOrder.splice(toIdx, 0, data.category);
-            writeJson(storageKeys.categoryOrder, currentOrder);
-            render();
-          }
-        } catch {
-          // 잘못된 드래그 데이터는 순서를 바꾸지 않는다.
-        }
-      });
-      bindDrop(groupDiv, "drag-over", (event) => {
-        try {
-          const data = JSON.parse(event.dataTransfer.getData("text/plain") || "{}");
-          if (data.type === "streamer" && data.sourceCategory !== cat) {
-            void updateCategory(data.platform, data.channelId, cat);
-          }
-        } catch {
-          // 잘못된 드래그 데이터는 카테고리를 바꾸지 않는다.
-        }
-      });
-
-      const itemsDiv = document.createElement("div");
-      itemsDiv.className = "category-items";
-      if (items && items.length > 0) {
-        items.sort((a, b) => {
-          const aLive = a.status === "live" ? 1 : 0;
-          const bLive = b.status === "live" ? 1 : 0;
-          if (aLive !== bLive) {
-            return bLive - aLive;
-          }
-          if (a.status === "live" && (a.viewerCount || 0) !== (b.viewerCount || 0)) {
-            return (b.viewerCount || 0) - (a.viewerCount || 0);
-          }
-          return a.streamerName.localeCompare(b.streamerName);
-        });
-        items.forEach((fav) => {
-          const item = document.createElement("button");
-          item.className = `favorite-item is-${fav.status}`;
-          item.draggable = true;
-          item.dataset.platform = fav.platform;
-          item.dataset.channelId = fav.channelId;
-          item.type = "button";
-          let dragged = false;
-          item.addEventListener("click", () => {
-            if (dragged) {
-              dragged = false;
-              return;
-            }
-
-            if (fav.watchUrl) {
-              window.open(fav.watchUrl, "_blank", "noopener,noreferrer");
-            }
-
-            if (fav.status === "live") {
-              item.dispatchEvent(new CustomEvent("raider:feature", {
-                bubbles: true,
-                detail: { platform: fav.platform, channelId: fav.channelId },
-              }));
-            }
-          });
-          item.addEventListener("dragstart", (event) => {
-            dragged = true;
-            event.dataTransfer.setData("text/plain", JSON.stringify({
-              type: "streamer",
-              platform: fav.platform,
-              channelId: fav.channelId,
-              sourceCategory: cat,
-            }));
-            event.dataTransfer.effectAllowed = "move";
-            item.classList.add("is-dragging");
-          });
-          item.addEventListener("dragend", () => {
-            item.classList.remove("is-dragging");
-            window.setTimeout(() => {
-              dragged = false;
-            }, 0);
-          });
-
-          const dot = document.createElement("span");
-          dot.className = "favorite-state-dot";
-          dot.setAttribute("aria-hidden", "true");
-          const copy = document.createElement("span");
-          copy.className = "favorite-item-copy";
-          const name = document.createElement("strong");
-          name.textContent = fav.streamerName;
-          const state = document.createElement("span");
-          state.textContent = fav.status === "live" ? "라이브" : fav.status === "delayed" ? "상태 확인 지연" : "오프라인";
-          copy.append(name, state);
-          item.append(dot, copy);
-          if (fav.status === "live" && fav.viewerCount !== undefined && fav.viewerCount !== null) {
-            const viewerSpan = document.createElement("span");
-            viewerSpan.className = "favorite-viewer";
-            viewerSpan.textContent = fav.viewerCount.toLocaleString();
-            item.append(viewerSpan);
-          }
-          itemsDiv.append(item);
-        });
-      } else {
-        const emptyPlaceholder = document.createElement("div");
-        emptyPlaceholder.className = "favorite-item-empty-placeholder";
-        emptyPlaceholder.textContent = "여기에 스트리머를 드래그하세요.";
-        itemsDiv.append(emptyPlaceholder);
-      }
-
-      groupDiv.append(itemsDiv);
-      fragment.append(groupDiv);
+      fragment.append(buildCategoryGroup(cat, items, categoriesList, collapsedCategories));
     });
     list.replaceChildren(fragment);
   }
@@ -282,6 +305,34 @@ export function startFavorites() {
     } catch {
       status.textContent = "카테고리를 변경하지 못했습니다.";
     }
+  }
+
+  async function mutateCategory(apiCall, updateList, errorMessage) {
+    try {
+      await apiCall();
+      for (const key of [storageKeys.customCategories, storageKeys.categoryOrder, storageKeys.collapsedCategories]) {
+        writeJson(key, updateList(readList(key)));
+      }
+      await finishWrite();
+    } catch {
+      status.textContent = errorMessage;
+    }
+  }
+
+  function renameCategory(oldCat, newCat) {
+    return mutateCategory(
+      () => renameFavoriteCategory(token, oldCat, newCat),
+      (items) => renameInList(items, oldCat, newCat),
+      "카테고리 이름을 변경하지 못했습니다.",
+    );
+  }
+
+  function removeCategory(cat) {
+    return mutateCategory(
+      () => deleteFavoriteCategory(token, cat),
+      (items) => removeFromList(items, cat),
+      "카테고리를 삭제하지 못했습니다.",
+    );
   }
 
   function bindStreamToggles() {
@@ -329,29 +380,51 @@ export function startFavorites() {
 
   const addCategoryBtn = document.querySelector(".favorites-add-category");
   const categoryDialog = document.getElementById("category-dialog");
+  const categoryDialogTitle = document.getElementById("category-dialog-title");
   const categoryName = document.getElementById("category-name");
+  const categoryConfirmBtn = categoryDialog?.querySelector('button[value="confirm"]');
+  let dialogMode = "add";
+  let renameTarget = "";
+
+  function openCategoryDialog(mode, currentName = "") {
+    if (!(categoryDialog instanceof HTMLDialogElement) || !(categoryName instanceof HTMLInputElement)) {
+      return;
+    }
+    dialogMode = mode;
+    renameTarget = currentName;
+    if (categoryDialogTitle) {
+      categoryDialogTitle.textContent = mode === "rename" ? "카테고리 이름 변경" : "새 카테고리";
+    }
+    if (categoryConfirmBtn) {
+      categoryConfirmBtn.textContent = mode === "rename" ? "변경" : "추가";
+    }
+    categoryName.value = currentName;
+    categoryDialog.showModal();
+  }
+
   if (addCategoryBtn && categoryDialog instanceof HTMLDialogElement && categoryName instanceof HTMLInputElement) {
     categoryDialog.addEventListener("close", () => {
       if (categoryDialog.returnValue !== "confirm") {
         return;
       }
-
-      const newCat = categoryName.value.trim();
-      if (!newCat || newCat.length > 100) {
+      const nextName = categoryName.value.trim();
+      if (!nextName || nextName.length > 100 || nextName === DEFAULT_CATEGORY) {
         return;
       }
-
+      if (dialogMode === "rename" && renameTarget && renameTarget !== nextName) {
+        void renameCategory(renameTarget, nextName);
+        return;
+      }
       const customCategories = readList(storageKeys.customCategories);
-      if (!customCategories.includes(newCat)) {
-        customCategories.push(newCat);
+      if (!customCategories.includes(nextName)) {
+        customCategories.push(nextName);
         writeJson(storageKeys.customCategories, customCategories);
         render();
       }
     });
     addCategoryBtn.addEventListener("click", (event) => {
       event.stopPropagation();
-      categoryName.value = "";
-      categoryDialog.showModal();
+      openCategoryDialog("add");
     });
   }
 

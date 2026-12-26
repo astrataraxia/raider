@@ -705,3 +705,107 @@ func TestOAuthCallbackCSRF(t *testing.T) {
 		t.Fatalf("callback with matching cookie = %d %q", resOK.StatusCode, resOK.Header.Get("Location"))
 	}
 }
+
+func TestStaticCacheAndCSP(t *testing.T) {
+	_, ts := newTestServer(t, config.Default())
+
+	resVer, err := http.Get(ts.URL + "/css/site.css?v=abc123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resVer.Body.Close()
+	if cc := resVer.Header.Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("versioned asset Cache-Control = %q, want immutable", cc)
+	}
+
+	resPlain, err := http.Get(ts.URL + "/css/site.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resPlain.Body.Close()
+	if cc := resPlain.Header.Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("unversioned asset Cache-Control = %q, want no-cache", cc)
+	}
+
+	resHome, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resHome.Body)
+	resHome.Body.Close()
+	csp := resHome.Header.Get("Content-Security-Policy")
+	m := regexp.MustCompile(`'nonce-([^']+)'`).FindStringSubmatch(csp)
+	if len(m) < 2 || !strings.Contains(string(body), `nonce="`+m[1]+`"`) {
+		t.Fatalf("CSP nonce mismatch: header=%q", csp)
+	}
+}
+
+func TestSortCategoryAndRecapRange(t *testing.T) {
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	srv, ts := newTestServer(t, config.Default())
+	srv.Now = func() time.Time { return now }
+
+	s1, _ := model.NewStream(model.PlatformSoop, "b1", "s1", "Alpha", "T1", 500, "", "https://play.sooplive.com/s1/b1", nil, now)
+	s2, _ := model.NewStream(model.PlatformChzzk, "b2", "c1", "Zeta", "T2", 100, "", "https://chzzk.naver.com/live/c1", nil, now)
+	srv.Snapshots.ApplySuccess(model.PlatformSoop, []model.Stream{s1}, now, nil)
+	srv.Snapshots.ApplySuccess(model.PlatformChzzk, []model.Stream{s2}, now, nil)
+
+	// Sort by platform puts CHZZK before SOOP despite lower viewers.
+	resSort, err := http.Get(ts.URL + "/?sort=platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sortHTML, _ := io.ReadAll(resSort.Body)
+	resSort.Body.Close()
+	if strings.Index(string(sortHTML), "Zeta") > strings.Index(string(sortHTML), "Alpha") {
+		t.Fatal("expected ?sort=platform to order CHZZK (Zeta) before SOOP (Alpha)")
+	}
+
+	// Category rename & delete API.
+	_ = srv.DB.UpsertFavorite(context.Background(), model.Favorite{Platform: model.PlatformChzzk, ChannelID: "c1", StreamerName: "Zeta", Category: "게임"})
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	rHome, _ := client.Get(ts.URL + "/")
+	homeBytes, _ := io.ReadAll(rHome.Body)
+	rHome.Body.Close()
+	csrf := extractCSRF(t, string(homeBytes))
+
+	reqRen, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/favorites/categories/"+url.PathEscape("게임"), bytes.NewBufferString(`{"name":"RPG"}`))
+	reqRen.Header.Set("RequestVerificationToken", csrf)
+	rRen, err := client.Do(reqRen)
+	if err != nil || rRen.StatusCode != http.StatusNoContent {
+		t.Fatalf("rename category = %v, %v", rRen, err)
+	}
+	rRen.Body.Close()
+
+	reqDel, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/favorites/categories/RPG", nil)
+	reqDel.Header.Set("RequestVerificationToken", csrf)
+	rDel, err := client.Do(reqDel)
+	if err != nil || rDel.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete category = %v, %v", rDel, err)
+	}
+	rDel.Body.Close()
+
+	// Hybrid recap range filter: veteran badge uses all-time first-seen, totals use 30d window.
+	_ = srv.DB.IncrementChatCounts(context.Background(), []model.ChatDelta{
+		{ChannelID: "c1", SenderChannelID: "me", DateYMD: 20260101, Delta: 100},
+		{ChannelID: "c1", SenderChannelID: "me", DateYMD: 20261225, Delta: 7},
+		{ChannelID: "c1", SenderChannelID: "latecomer", DateYMD: 20261220, Delta: 50},
+	})
+	rec := httptest.NewRecorder()
+	srv.setSession(rec, httptest.NewRequest(http.MethodGet, "/", nil), "me", "MeUser")
+	reqRecap, _ := http.NewRequest(http.MethodGet, ts.URL+"/recap?range=30d", nil)
+	for _, c := range rec.Result().Cookies() {
+		reqRecap.AddCookie(c)
+	}
+	rRecap, err := client.Do(reqRecap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recapBody, _ := io.ReadAll(rRecap.Body)
+	rRecap.Body.Close()
+	html := string(recapBody)
+	if !strings.Contains(html, "2026-01-01") || !strings.Contains(html, "고인물") || !strings.Contains(html, "채팅 7건 중 7건") {
+		t.Fatalf("unexpected 30d hybrid recap HTML: %s", html)
+	}
+}
